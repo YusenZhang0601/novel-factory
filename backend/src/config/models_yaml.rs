@@ -119,8 +119,17 @@ pub struct ModelsConfig {
 impl ModelsConfig {
     pub fn default_config() -> Self {
         let mut providers = HashMap::new();
+        let mut go_pricing = HashMap::new();
+        go_pricing.insert(
+            "deepseek-v4.1-flash".to_string(),
+            ModelPricing {
+                input: 0.15,
+                cached_input: 0.003,
+                output: 0.60,
+            },
+        );
         providers.insert(
-            "opencode_go_openai".to_string(),
+            "opencode_go".to_string(),
             ProviderConfig {
                 protocol: LlmProtocol::OpenaiChat,
                 base_url: "https://opencode.ai/inference/go/openai/v1".to_string(),
@@ -133,71 +142,31 @@ impl ModelsConfig {
                 omit_temperature: false,
                 timeout_secs: 180,
                 max_retries: 3,
-                pricing_per_1m: HashMap::new(),
-                input_cost_per_1m: 0.25,
-                cached_input_cost_per_1m: 0.025,
-                output_cost_per_1m: 0.75,
-            },
-        );
-        providers.insert(
-            "opencode_go_anthropic".to_string(),
-            ProviderConfig {
-                protocol: LlmProtocol::AnthropicMessages,
-                base_url: "https://opencode.ai/inference/go/anthropic/v1".to_string(),
-                models_url: Some("https://opencode.ai/inference/go/v1/models".to_string()),
-                api_key_env: "OPENCODE_GO_API_KEY".to_string(),
-                user_agent: Some("novel-factory/0.1".to_string()),
-                session_header: Some("x-opencode-session".to_string()),
-                reasoning_field: None,
-                headers: HashMap::new(),
-                omit_temperature: false,
-                timeout_secs: 180,
-                max_retries: 3,
-                pricing_per_1m: HashMap::new(),
-                input_cost_per_1m: 0.8,
-                cached_input_cost_per_1m: 0.08,
-                output_cost_per_1m: 4.0,
-            },
-        );
-        providers.insert(
-            "deepseek".to_string(),
-            ProviderConfig {
-                protocol: LlmProtocol::OpenaiChat,
-                base_url: "https://api.deepseek.com/v1".to_string(),
-                models_url: None,
-                api_key_env: "DEEPSEEK_API_KEY".to_string(),
-                user_agent: Some("novel-factory/0.1".to_string()),
-                session_header: None,
-                reasoning_field: Some("reasoning_content".to_string()),
-                headers: HashMap::new(),
-                omit_temperature: false,
-                timeout_secs: 180,
-                max_retries: 3,
-                pricing_per_1m: HashMap::new(),
-                input_cost_per_1m: 0.27,
-                cached_input_cost_per_1m: 0.07,
-                output_cost_per_1m: 1.10,
+                pricing_per_1m: go_pricing,
+                input_cost_per_1m: 0.15,
+                cached_input_cost_per_1m: 0.003,
+                output_cost_per_1m: 0.60,
             },
         );
 
         let mut roles = HashMap::new();
-        for (role, prov, model, temp) in [
-            ("planner", "opencode_go_openai", "deepseek-v4.1-flash", 0.5),
-            ("writer", "opencode_go_openai", "deepseek-v4.1-flash", 0.8),
-            ("critic", "opencode_go_anthropic", "qwen4-max", 0.3),
-            ("de_ai", "opencode_go_anthropic", "qwen4-max", 0.4),
-            ("extractor", "opencode_go_openai", "deepseek-v4.1-flash", 0.1),
-            ("deconstructor", "opencode_go_openai", "deepseek-v4.1-flash", 0.3),
-            ("world_tick", "opencode_go_openai", "deepseek-v4.1-flash", 0.4),
+        for (role, temp, max_tok) in [
+            ("planner", 0.5, 10_240),
+            ("writer", 0.8, 12_000),
+            ("critic", 0.3, 10_240),
+            ("de_ai", 0.4, 12_000),
+            ("extractor", 0.1, 8_192),
+            ("deconstructor", 0.3, 10_240),
+            ("world_tick", 0.4, 8_192),
         ] {
             roles.insert(
                 role.to_string(),
                 RoleRoute {
-                    provider: prov.to_string(),
-                    model: model.to_string(),
+                    provider: "opencode_go".to_string(),
+                    model: "deepseek-v4.1-flash".to_string(),
                     temperature: Some(temp),
                     omit_temperature: false,
-                    max_tokens: Some(8192),
+                    max_tokens: Some(max_tok),
                     max_chapter_tokens_budget: Some(150_000),
                 },
             );

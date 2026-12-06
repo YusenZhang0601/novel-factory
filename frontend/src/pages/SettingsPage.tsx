@@ -21,6 +21,74 @@ import type {
   SkillFile,
 } from '@/types/api';
 
+const DEFAULT_OPENCODE_GO_YAML = `default_user_agent: "novel-factory/0.1"
+
+providers:
+  opencode_go:
+    protocol: openai_chat
+    base_url: "https://opencode.ai/inference/go/openai/v1"
+    models_url: "https://opencode.ai/inference/go/v1/models"
+    api_key_env: "OPENCODE_GO_API_KEY"
+    user_agent: "novel-factory/0.1"
+    session_header: "x-opencode-session"
+    reasoning_field: "reasoning_content"
+    headers: {}
+    timeout_secs: 180
+    max_retries: 3
+    input_cost_per_1m: 0.15
+    cached_input_cost_per_1m: 0.003
+    output_cost_per_1m: 0.60
+    pricing_per_1m:
+      deepseek-v4.1-flash:
+        input: 0.15
+        cached_input: 0.003
+        output: 0.60
+
+roles:
+  planner:
+    provider: opencode_go
+    model: deepseek-v4.1-flash
+    temperature: 0.6
+    max_tokens: 10240
+    max_chapter_tokens_budget: 60000
+  writer:
+    provider: opencode_go
+    model: deepseek-v4.1-flash
+    temperature: 0.85
+    max_tokens: 12000
+    max_chapter_tokens_budget: 150000
+  critic:
+    provider: opencode_go
+    model: deepseek-v4.1-flash
+    temperature: 0.3
+    max_tokens: 10240
+    max_chapter_tokens_budget: 80000
+  de_ai:
+    provider: opencode_go
+    model: deepseek-v4.1-flash
+    temperature: 0.4
+    max_tokens: 12000
+    max_chapter_tokens_budget: 80000
+  extractor:
+    provider: opencode_go
+    model: deepseek-v4.1-flash
+    temperature: 0.1
+    max_tokens: 8192
+    max_chapter_tokens_budget: 60000
+  deconstructor:
+    provider: opencode_go
+    model: deepseek-v4.1-flash
+    temperature: 0.3
+    max_tokens: 10240
+    max_chapter_tokens_budget: 120000
+  world_tick:
+    provider: opencode_go
+    model: deepseek-v4.1-flash
+    temperature: 0.5
+    max_tokens: 8192
+    max_chapter_tokens_budget: 60000
+`;
+
 type SettingsTab = 'models' | 'prompts' | 'skills' | 'system';
 
 export const SettingsPage: React.FC = () => {
@@ -279,6 +347,11 @@ export const SettingsPage: React.FC = () => {
               </p>
 
               <div className="rounded-lg bg-[var(--nf-surface-2)] p-3 text-xs nf-mono flex flex-col gap-1">
+                <div>provider: opencode_go</div>
+                <div>
+                  default_model:{' '}
+                  <strong className="text-[var(--nf-jade)]">deepseek-v4.1-flash</strong>
+                </div>
                 <div>protocol: {openCodeProvider?.protocol || 'openai_chat'}</div>
                 <div>
                   base_url:{' '}
@@ -300,6 +373,19 @@ export const SettingsPage: React.FC = () => {
                   <div>headers: {JSON.stringify(openCodeProvider.headers)}</div>
                 )}
               </div>
+
+              <button
+                type="button"
+                data-testid="nf-settings-apply-default-opencode"
+                aria-label="套用默认 OpenCode Go 与 deepseek-v4.1-flash 全岗位路由预设"
+                onClick={() => {
+                  setModelsYaml(DEFAULT_OPENCODE_GO_YAML);
+                  setToast('已载入默认 OpenCode Go（deepseek-v4.1-flash）全岗位配置，点击“保存并热重载”生效。');
+                }}
+                className="nf-btn text-xs self-start"
+              >
+                载入默认预设 (opencode_go / deepseek-v4.1-flash)
+              </button>
             </section>
 
             {/* Per-Role Routing Summary */}
@@ -307,7 +393,8 @@ export const SettingsPage: React.FC = () => {
               <h2 className="text-sm font-semibold">各岗位模型路由表 (Role Routing)</h2>
               {Object.keys(roles).length === 0 ? (
                 <p className="text-xs text-[var(--nf-ink-muted)]">
-                  在右侧 `models.yaml` 中配置 `roles:`（如 planner / writer / critic / de_ai / extractor / deconstructor / world_tick）。
+                  默认全部 7 个岗位（planner / writer / critic / de_ai / extractor / deconstructor / world_tick）统一路由至{' '}
+                  <code className="nf-mono">opencode_go / deepseek-v4.1-flash</code>。
                 </p>
               ) : (
                 <table className="w-full text-xs border-collapse">

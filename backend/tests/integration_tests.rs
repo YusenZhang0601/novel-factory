@@ -1683,4 +1683,19 @@ async fn test_temperature_omission_and_http_400_auto_retry() {
     );
     assert!(norm.contains("第一段。\n第二段。"));
     assert!(!norm.contains("第一段。\n\n第二段。"));
+
+    // 6. Verify built-in ModelsConfig::default_config() locks ALL 7 roles strictly to opencode_go / deepseek-v4.1-flash
+    let default_models = ModelsConfig::default_config();
+    assert_eq!(default_models.roles.len(), 7);
+    assert!(default_models.providers.contains_key("opencode_go"));
+    for (role_name, route) in &default_models.roles {
+        assert_eq!(
+            route.provider, "opencode_go",
+            "Default role '{role_name}' must use provider opencode_go"
+        );
+        assert_eq!(
+            route.model, "deepseek-v4.1-flash",
+            "Default role '{role_name}' must use model deepseek-v4.1-flash"
+        );
+    }
 }

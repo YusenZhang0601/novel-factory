@@ -1,6 +1,6 @@
 # OpenCode Go Official Protocol Integration Guide
 
-Novel Factory includes first-class, hot-reloadable support for **OpenCode Go** alongside direct DeepSeek, Gemini, Anthropic, OpenAI, and local Ollama providers.
+Novel Factory includes first-class, hot-reloadable support for **OpenCode Go** alongside direct DeepSeek, Gemini, Anthropic, OpenAI, and local Ollama providers. By default, all 7 pipeline roles (`planner`, `writer`, `critic`, `de_ai`, `extractor`, `deconstructor`, `world_tick`) route to **`opencode_go` / `deepseek-v4.1-flash`** (`openai_chat`); other providers and cross-model pairings remain optional hot-swappable presets in `/data/config/models.yaml`.
 
 ## 1. Family-Specific Inference Base URLs
 

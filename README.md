@@ -23,9 +23,9 @@
   - Change prompts (`prompts/*.md`), Agent Skills (`skills/*/SKILL.md` — including `sepia-deai`, `webnovel-craft`, `book-deconstructor`), genre packs (`genres/*.toml`), book rules (`book.toml`), and LLM routing (`models.yaml`) with **zero recompilation**.
 - **Prefix-Cache Dual-Anchoring & OpenCode Go Native Support**:
   - Assembles context strictly from immutable prefix (craft constitution, world laws, static voice fingerprints, volume summary) to dynamic tail (arc window, chapter slice, FTS5 recalls, scene blueprint) to maximize KV cache hit rate.
-  - Pluggable multi-protocol LLM router supporting **OpenCode Go** (`openai_chat`, `openai_responses`, `anthropic_messages`, `gemini`, honest `User-Agent`, provider-scoped `x-opencode-session`), plus DeepSeek, Gemini, Anthropic, OpenAI, and local Ollama.
-- **Cross-Model Immune System & Adversarial Cut**:
-  - Pair a fast writer model with an independent cross-model critic running **Sepia 3-Pass narrative diagnosis** (Architecture → Discourse Rhythm & Chinese sentence-length spread → Character Voice & OOC guard) plus **Adversarial Cut Diff** (surgical 300–500 char tightening with hunk-by-hunk accept/reject).
+  - Pluggable multi-protocol LLM router defaulting all 7 roles to **OpenCode Go (`opencode_go` / `deepseek-v4.1-flash`)** with honest `User-Agent` and strictly provider-scoped `x-opencode-session`, plus optional presets for OpenCode Go Responses/Anthropic, DeepSeek, Gemini, Anthropic, OpenAI, and local Ollama.
+- **Immune System, Sepia 3-Pass Critique & Adversarial Cut**:
+  - Runs **Sepia 3-Pass narrative diagnosis** (Architecture → Discourse Rhythm & Chinese sentence-length spread → Character Voice & OOC guard) plus **Adversarial Cut Diff** (surgical 300–500 char tightening with hunk-by-hunk accept/reject), defaulting to `opencode_go / deepseek-v4.1-flash` with optional cross-model critic routing in `models.yaml`.
 - **Human & Agent Dual-Citizen Web Workbench**:
   - Responsive React 19 UI across desktop, tablet, and phone with **1-click `Co-Create` ↔ `Auto Cruise`** mode switching, live director steering, inline text-selection batch revision diffs, dual-axis time-slider replay, branching plot forecasts, off-screen `WorldTick` simulation, short-story workshop, and book deconstructor.
   - Full `data-testid="nf-<module>-<action>"` / `aria-label` DOM contract and 1:1 **OpenAPI 3.1** (`/openapi.json` & `/docs`) for seamless Coding Agent and browser automation collaboration.

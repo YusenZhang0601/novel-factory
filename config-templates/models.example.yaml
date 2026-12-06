@@ -195,8 +195,10 @@ providers:
 # -----------------------------------------------------------------------------
 # Per-Role Routing
 # -----------------------------------------------------------------------------
-# Cross-Model Critic Rule: pair `writer` and `critic` on distinct model families
-# so critique avoids self-reinforcing blind spots.
+# Default Policy: ALL 7 roles default to `opencode_go` / `deepseek-v4.1-flash`
+# for maximum Prefix-Cache reuse, 1M context, and predictable Go quota usage.
+# Optional providers above can be swapped in per role at any time without rebuild.
+# High `max_tokens` (8192-12000) gives reasoning models headroom for thinking + JSON.
 roles:
   planner:
     provider: opencode_go
@@ -212,20 +214,17 @@ roles:
     max_tokens: 12000
     max_chapter_tokens_budget: 200000
 
-  # Newer Anthropic / OpenAI Responses models (e.g. claude-haiku-5-5, gpt-6-luna)
-  # deprecate or disallow `temperature`; set `omit_temperature: true` for 0-retry calls.
-  # High `max_tokens` (8192-12000) gives reasoning models headroom for thinking + JSON.
   critic:
-    provider: opencode_go_anthropic
-    model: "claude-haiku-5-5"
-    omit_temperature: true
+    provider: opencode_go
+    model: "deepseek-v4.1-flash"
+    temperature: 0.30
     max_tokens: 10240
     max_chapter_tokens_budget: 120000
 
   de_ai:
-    provider: opencode_go_responses
-    model: "gpt-6-luna"
-    omit_temperature: true
+    provider: opencode_go
+    model: "deepseek-v4.1-flash"
+    temperature: 0.45
     max_tokens: 12000
     max_chapter_tokens_budget: 140000
 
