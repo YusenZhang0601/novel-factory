@@ -690,7 +690,7 @@ pub async fn run_sepia_critic(
             dynamic_user_prompt: user,
             logical_session_id: chapter_session_id(book_id, chapter_index),
             temperature_override: Some(0.25),
-            max_tokens_override: Some(3072),
+            max_tokens_override: None,
             chapter_tokens_so_far: used_tokens,
             book_max_tokens_per_chapter: book_cfg.max_tokens_per_chapter,
         })
@@ -713,6 +713,30 @@ pub async fn run_sepia_critic(
 
     let (passes, reactions) = parse_critic_output(&resp.content, run_reader_sim);
     Ok((passes, reactions, resp.usage))
+}
+
+/// Collapses extraneous blank lines between consecutive narrative paragraphs when Rule 152 is enabled,
+/// preserving markdown headings (`# ...`) and explicit scene breaks (`***` / `---`).
+pub fn normalize_rule152_paragraphs(text: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut prev_was_structural = true;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if prev_was_structural && !out.is_empty() && !out.last().unwrap().trim().is_empty() {
+                out.push("");
+            }
+            continue;
+        }
+        let is_structural = trimmed.starts_with('#') || trimmed == "***" || trimmed == "---";
+        out.push(line);
+        prev_was_structural = is_structural;
+    }
+    let mut joined = out.join("\n");
+    if text.ends_with('\n') && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
 }
 
 /// Runs Adversarial Cut Diff: trims bloat/explainer prose and returns Red/Green Hunk Diffs.
@@ -770,14 +794,21 @@ pub async fn run_adversarial_cut(
             dynamic_user_prompt: user,
             logical_session_id: chapter_session_id(book_id, chapter_index),
             temperature_override: Some(0.35),
-            max_tokens_override: Some(8192),
+            max_tokens_override: None,
             chapter_tokens_so_far: used_tokens,
             book_max_tokens_per_chapter: book_cfg.max_tokens_per_chapter,
         })
         .await?;
 
-    let (revised, hunks) =
+    let (mut revised, mut hunks) =
         parse_hunks_or_revised_prose(&original, &resp.content, "Adversarial cut: tighten prose");
+    if book_cfg.zero_blank_lines_in_narrative {
+        let normalized = normalize_rule152_paragraphs(&revised);
+        if normalized != revised {
+            revised = normalized;
+            hunks = compute_diff_hunks(&original, &revised, "Adversarial cut: tighten prose");
+        }
+    }
     let orig_words = count_words(&original);
     let rev_words = count_words(&revised);
     let total_cut = orig_words.saturating_sub(rev_words);
@@ -852,17 +883,24 @@ pub async fn run_annotate_revise(
             dynamic_user_prompt: user,
             logical_session_id: chapter_session_id(book_id, chapter_index),
             temperature_override: Some(0.45),
-            max_tokens_override: Some(8192),
+            max_tokens_override: None,
             chapter_tokens_so_far: used_tokens,
             book_max_tokens_per_chapter: book_cfg.max_tokens_per_chapter,
         })
         .await?;
 
-    let (revised, hunks) = parse_hunks_or_revised_prose(
+    let (mut revised, mut hunks) = parse_hunks_or_revised_prose(
         &original,
         &resp.content,
         "Applied inline author annotation",
     );
+    if book_cfg.zero_blank_lines_in_narrative {
+        let normalized = normalize_rule152_paragraphs(&revised);
+        if normalized != revised {
+            revised = normalized;
+            hunks = compute_diff_hunks(&original, &revised, "Applied inline author annotation");
+        }
+    }
 
     let bdir_log = bdir.clone();
     let book_id_s = book_id.to_string();
@@ -957,7 +995,7 @@ pub async fn run_extract_events(
             dynamic_user_prompt: user,
             logical_session_id: chapter_session_id(book_id, chapter_index),
             temperature_override: Some(0.1),
-            max_tokens_override: Some(3072),
+            max_tokens_override: None,
             chapter_tokens_so_far: used_tokens,
             book_max_tokens_per_chapter: book_cfg.max_tokens_per_chapter,
         })
@@ -1064,7 +1102,7 @@ pub async fn run_world_tick(
             dynamic_user_prompt: user,
             logical_session_id: format!("nf-{book_id}-worldtick"),
             temperature_override: Some(0.45),
-            max_tokens_override: Some(3072),
+            max_tokens_override: None,
             chapter_tokens_so_far: 0,
             book_max_tokens_per_chapter: 500_000,
         })
@@ -1151,7 +1189,7 @@ pub async fn run_branch_forecast(
             dynamic_user_prompt: user,
             logical_session_id: chapter_session_id(book_id, chapter_index),
             temperature_override: Some(0.75),
-            max_tokens_override: Some(4096),
+            max_tokens_override: None,
             chapter_tokens_so_far: 0,
             book_max_tokens_per_chapter: 500_000,
         })
@@ -1247,7 +1285,7 @@ pub async fn run_generate_arc(
             dynamic_user_prompt: user,
             logical_session_id: format!("nf-{book_id}-arc"),
             temperature_override: Some(0.6),
-            max_tokens_override: Some(2048),
+            max_tokens_override: None,
             chapter_tokens_so_far: 0,
             book_max_tokens_per_chapter: 500_000,
         })
@@ -1309,7 +1347,7 @@ pub async fn run_short_story_polish(
             dynamic_user_prompt: user,
             logical_session_id: format!("nf-{book_id}-short"),
             temperature_override: Some(0.45),
-            max_tokens_override: Some(8192),
+            max_tokens_override: None,
             chapter_tokens_so_far: 0,
             book_max_tokens_per_chapter: 500_000,
         })

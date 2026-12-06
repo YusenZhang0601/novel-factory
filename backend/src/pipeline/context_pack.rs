@@ -149,12 +149,16 @@ pub fn build_context_pack_sync(
 
     // 1.2 Book World Laws + Style Bible (Static Canon Anchor #1)
     let mut world_text = format!(
-        "Book: {} (Genre: {}, Word Range: {}-{}, Zero Blank Lines: {})\n",
+        "Book: {} (Genre: {}, Word Range: {}-{}, Zero Blank Lines: {})\nCalendar: era={}, epoch_year={}, days_per_year={}, age_mode={}\n",
         book_cfg.title,
         book_cfg.genre,
         book_cfg.min_words,
         book_cfg.max_words,
-        book_cfg.zero_blank_lines_in_narrative
+        book_cfg.zero_blank_lines_in_narrative,
+        canon.world_laws.calendar.era_name,
+        canon.world_laws.calendar.epoch_year,
+        canon.world_laws.calendar.days_per_year,
+        canon.world_laws.calendar.age_mode
     );
     if !canon.world_laws.rules.is_empty() {
         world_text.push_str("\n### World Laws\n");

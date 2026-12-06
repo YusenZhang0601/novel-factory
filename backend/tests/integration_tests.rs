@@ -673,6 +673,7 @@ fn test_opencode_go_header_isolation_anti_spoof_and_pricing() {
         session_header: Some("x-opencode-session".to_string()),
         reasoning_field: Some("reasoning_content".to_string()),
         headers: go_headers,
+        omit_temperature: false,
         timeout_secs: 180,
         max_retries: 3,
         pricing_per_1m: go_pricing,
@@ -690,6 +691,7 @@ fn test_opencode_go_header_isolation_anti_spoof_and_pricing() {
         session_header: None,
         reasoning_field: Some("reasoning_content".to_string()),
         headers: HashMap::new(),
+        omit_temperature: false,
         timeout_secs: 180,
         max_retries: 3,
         pricing_per_1m: HashMap::new(),
@@ -1491,4 +1493,194 @@ fn test_all_config_template_prompt_parsers_and_strip_tail() {
     assert!(rep_md.contains("拆书分析报告"));
     assert_eq!(dec_chunks.len(), 1);
     assert!(dec_chunks[0].content.contains("先抛物理反常再逼问"));
+}
+
+#[tokio::test]
+async fn test_temperature_omission_and_http_400_auto_retry() {
+    use axum::{routing::post, Json, Router};
+    use novel_factory::config::{
+        models_yaml::{ModelsConfig, RoleRoute},
+        ConfigStore,
+    };
+    use novel_factory::llm::{
+        build_request_payload, is_temperature_unsupported_400, resolve_temperature, LlmRequest,
+        LlmRouter,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    // 1. Unit assertions on exact live OpenCode Go error payloads
+    assert!(is_temperature_unsupported_400(
+        400,
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"`temperature` is deprecated for this model."}}"#
+    ));
+    assert!(is_temperature_unsupported_400(
+        400,
+        r#"{"error":{"code":"unsupported_parameter","message":"Unsupported parameter: 'temperature' is not supported with this model."}}"#
+    ));
+    assert!(!is_temperature_unsupported_400(400, r#"{"error":"invalid api key"}"#));
+    assert!(!is_temperature_unsupported_400(500, r#"{"error":"temperature"}"#));
+
+    // 2. omit_temperature overrides temperature_override and omits key from all 4 protocols
+    let mut prov = ProviderConfig {
+        protocol: LlmProtocol::AnthropicMessages,
+        base_url: "https://example.invalid/anthropic/v1".to_string(),
+        models_url: None,
+        api_key_env: String::new(),
+        user_agent: None,
+        session_header: None,
+        reasoning_field: None,
+        headers: HashMap::new(),
+        omit_temperature: false,
+        timeout_secs: 30,
+        max_retries: 1,
+        pricing_per_1m: HashMap::new(),
+        input_cost_per_1m: 0.0,
+        cached_input_cost_per_1m: 0.0,
+        output_cost_per_1m: 0.0,
+    };
+    let route_omit = RoleRoute {
+        provider: "p".to_string(),
+        model: "claude-haiku-5-5".to_string(),
+        temperature: Some(0.3),
+        omit_temperature: true,
+        max_tokens: Some(1024),
+        max_chapter_tokens_budget: None,
+    };
+    assert_eq!(resolve_temperature(&prov, &route_omit, Some(0.25)), None);
+
+    for proto in [
+        LlmProtocol::OpenaiChat,
+        LlmProtocol::OpenaiResponses,
+        LlmProtocol::AnthropicMessages,
+        LlmProtocol::Gemini,
+    ] {
+        prov.protocol = proto;
+        let (_, body) = build_request_payload(&prov, "m", "sys", "usr", None, 1024, false);
+        assert!(body.get("temperature").is_none());
+        if let Some(gc) = body.get("generationConfig") {
+            assert!(gc.get("temperature").is_none());
+        }
+    }
+
+    // 3. Live mock HTTP server: rejects HTTP 400 when `temperature` is sent, succeeds HTTP 200 on auto-retry without it!
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = calls.clone();
+    let mock_app = Router::new().route(
+        "/responses",
+        post(move |Json(payload): Json<serde_json::Value>| {
+            let c = calls_srv.clone();
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                if payload.get("temperature").is_some() {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": {
+                                "code": "unsupported_parameter",
+                                "message": "Unsupported parameter: 'temperature' is not supported with this model."
+                            }
+                        })),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "output_text": "Tightened prose without temperature.",
+                            "usage": { "input_tokens": 100, "output_tokens": 20 }
+                        })),
+                    )
+                }
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let store = ConfigStore::load_and_watch(tmp.path(), None).unwrap();
+    let mut mcfg = ModelsConfig::default();
+    mcfg.providers.insert(
+        "mock_resp".to_string(),
+        ProviderConfig {
+            protocol: LlmProtocol::OpenaiResponses,
+            base_url: format!("http://{addr}"),
+            models_url: None,
+            api_key_env: String::new(),
+            user_agent: None,
+            session_header: None,
+            reasoning_field: None,
+            headers: HashMap::new(),
+            omit_temperature: false,
+            timeout_secs: 10,
+            max_retries: 1,
+            pricing_per_1m: HashMap::new(),
+            input_cost_per_1m: 0.1,
+            cached_input_cost_per_1m: 0.01,
+            output_cost_per_1m: 0.5,
+        },
+    );
+    mcfg.roles.insert(
+        "de_ai".to_string(),
+        RoleRoute {
+            provider: "mock_resp".to_string(),
+            model: "gpt-6-luna".to_string(),
+            temperature: Some(0.35),
+            omit_temperature: false,
+            max_tokens: Some(1024),
+            max_chapter_tokens_budget: None,
+        },
+    );
+    store
+        .update_models_yaml(&serde_yaml::to_string(&mcfg).unwrap())
+        .unwrap();
+
+    let router = LlmRouter::new(store);
+    let resp = router
+        .complete(LlmRequest {
+            role: "de_ai".to_string(),
+            immutable_system_prefix: "sys".to_string(),
+            dynamic_user_prompt: "usr".to_string(),
+            logical_session_id: "nf-test-ch001".to_string(),
+            temperature_override: Some(0.35),
+            max_tokens_override: Some(512),
+            chapter_tokens_so_far: 0,
+            book_max_tokens_per_chapter: 100_000,
+        })
+        .await
+        .unwrap();
+
+    srv_handle.abort();
+    assert_eq!(resp.content, "Tightened prose without temperature.");
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "Should auto-retry once without temperature");
+
+    // 4. Verify compute_diff_hunks skips empty-to-empty blank-line noise hunks while keeping real edits
+    let hunks = novel_factory::pipeline::diff::compute_diff_hunks(
+        "第一段。\n第二段。\n第三段。",
+        "第一段。\n\n第二段精修。\n\n第三段。",
+        "tighten",
+    );
+    assert!(
+        !hunks
+            .iter()
+            .any(|h| h.original_text.trim().is_empty() && h.revised_text.trim().is_empty()),
+        "Empty-to-empty blank-line noise hunks must be skipped"
+    );
+    assert!(
+        hunks.iter().any(|h| h.revised_text.contains("第二段精修")),
+        "Genuine content edits must be preserved"
+    );
+
+    // 5. Verify Rule 152 paragraph normalization strips LLM-inserted blank lines between narrative paragraphs
+    let norm = novel_factory::pipeline::workflows::normalize_rule152_paragraphs(
+        "# 第一章\n\n第一段。\n\n第二段。\n\n***\n\n第三段。\n",
+    );
+    assert!(norm.contains("第一段。\n第二段。"));
+    assert!(!norm.contains("第一段。\n\n第二段。"));
 }

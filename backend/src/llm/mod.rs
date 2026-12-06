@@ -268,10 +268,10 @@ impl LlmRouter {
         let hdr_map = build_provider_headers(provider, api_key, &req.logical_session_id)
             .map_err(|e| (false, e.to_string()))?;
         let headers = to_reqwest_headers(&hdr_map).map_err(|e| (false, e.to_string()))?;
-        let temperature = req.temperature_override.or(route.temperature).unwrap_or(0.6);
-        let max_tokens = req.max_tokens_override.or(route.max_tokens).unwrap_or(4096);
+        let mut temperature = resolve_temperature(provider, route, req.temperature_override);
+        let max_tokens = req.max_tokens_override.or(route.max_tokens).unwrap_or(8192);
 
-        let (url, body) = build_request_payload(
+        let (url, mut body) = build_request_payload(
             provider,
             &route.model,
             &req.immutable_system_prefix,
@@ -281,21 +281,50 @@ impl LlmRouter {
             false,
         );
 
-        let resp = self
+        let mut resp = self
             .client
             .post(&url)
-            .headers(headers)
+            .headers(headers.clone())
             .timeout(Duration::from_secs(provider.timeout_secs.max(15)))
             .json(&body)
             .send()
             .await
             .map_err(|e| (true, format!("HTTP transport error to {provider_id}: {e}")))?;
 
-        let status = resp.status();
-        let text = resp
+        let mut status = resp.status();
+        let mut text = resp
             .text()
             .await
             .map_err(|e| (true, format!("Read response body error: {e}")))?;
+
+        // Auto-retry once without `temperature` when newer/reasoning models reject it with HTTP 400
+        if temperature.is_some() && is_temperature_unsupported_400(status.as_u16(), &text) {
+            temperature = None;
+            let (_, retry_body) = build_request_payload(
+                provider,
+                &route.model,
+                &req.immutable_system_prefix,
+                &req.dynamic_user_prompt,
+                temperature,
+                max_tokens,
+                false,
+            );
+            body = retry_body;
+            resp = self
+                .client
+                .post(&url)
+                .headers(headers)
+                .timeout(Duration::from_secs(provider.timeout_secs.max(15)))
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| (true, format!("HTTP transport error to {provider_id}: {e}")))?;
+            status = resp.status();
+            text = resp
+                .text()
+                .await
+                .map_err(|e| (true, format!("Read response body error: {e}")))?;
+        }
 
         if !status.is_success() {
             let retryable = matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504 | 529);
@@ -325,7 +354,7 @@ impl LlmRouter {
 
         let hdr_map = build_provider_headers(&provider, &api_key, &req.logical_session_id)?;
         let headers = to_reqwest_headers(&hdr_map)?;
-        let temperature = req.temperature_override.or(route.temperature).unwrap_or(0.75);
+        let temperature = resolve_temperature(&provider, &route, req.temperature_override);
         let max_tokens = req.max_tokens_override.or(route.max_tokens).unwrap_or(8192);
 
         let (url, body) = build_request_payload(
@@ -345,13 +374,13 @@ impl LlmRouter {
             let started = Instant::now();
             let resp_res = client
                 .post(&url)
-                .headers(headers)
+                .headers(headers.clone())
                 .timeout(Duration::from_secs(provider.timeout_secs.max(30)))
                 .json(&body)
                 .send()
                 .await;
 
-            let resp = match resp_res {
+            let mut resp = match resp_res {
                 Ok(r) => r,
                 Err(e) => {
                     let _ = tx
@@ -366,13 +395,56 @@ impl LlmRouter {
             if !resp.status().is_success() {
                 let code = resp.status().as_u16();
                 let err_txt = resp.text().await.unwrap_or_default();
-                let _ = tx
-                    .send(StreamDelta::Error(format!(
-                        "Provider '{provider_id}' HTTP {code}: {}",
-                        err_txt.chars().take(400).collect::<String>()
-                    )))
-                    .await;
-                return;
+                if temperature.is_some() && is_temperature_unsupported_400(code, &err_txt) {
+                    let (_, retry_body) = build_request_payload(
+                        &provider,
+                        &route.model,
+                        &req.immutable_system_prefix,
+                        &req.dynamic_user_prompt,
+                        None,
+                        max_tokens,
+                        true,
+                    );
+                    match client
+                        .post(&url)
+                        .headers(headers)
+                        .timeout(Duration::from_secs(provider.timeout_secs.max(30)))
+                        .json(&retry_body)
+                        .send()
+                        .await
+                    {
+                        Ok(r2) if r2.status().is_success() => {
+                            resp = r2;
+                        }
+                        Ok(r2) => {
+                            let c2 = r2.status().as_u16();
+                            let t2 = r2.text().await.unwrap_or_default();
+                            let _ = tx
+                                .send(StreamDelta::Error(format!(
+                                    "Provider '{provider_id}' HTTP {c2}: {}",
+                                    t2.chars().take(400).collect::<String>()
+                                )))
+                                .await;
+                            return;
+                        }
+                        Err(e) => {
+                            let _ = tx
+                                .send(StreamDelta::Error(format!(
+                                    "HTTP stream retry error to {provider_id}: {e}"
+                                )))
+                                .await;
+                            return;
+                        }
+                    }
+                } else {
+                    let _ = tx
+                        .send(StreamDelta::Error(format!(
+                            "Provider '{provider_id}' HTTP {code}: {}",
+                            err_txt.chars().take(400).collect::<String>()
+                        )))
+                        .await;
+                    return;
+                }
             }
 
             let mut full_content = String::new();
@@ -468,12 +540,40 @@ impl LlmRouter {
     }
 }
 
+/// Resolves effective temperature honoring `omit_temperature` on either provider or role.
+pub fn resolve_temperature(
+    provider: &ProviderConfig,
+    route: &RoleRoute,
+    override_temp: Option<f32>,
+) -> Option<f32> {
+    if provider.omit_temperature || route.omit_temperature {
+        None
+    } else {
+        override_temp.or(route.temperature)
+    }
+}
+
+/// Detects upstream HTTP 400 responses rejecting the `temperature` parameter
+/// (e.g. Anthropic `temperature is deprecated` or OpenAI Responses `Unsupported parameter: 'temperature'`).
+pub fn is_temperature_unsupported_400(status_code: u16, body: &str) -> bool {
+    if status_code != 400 {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("temperature")
+        && (lower.contains("unsupported")
+            || lower.contains("deprecated")
+            || lower.contains("not supported")
+            || lower.contains("invalid_request_error")
+            || lower.contains("unknown parameter"))
+}
+
 pub fn build_request_payload(
     provider: &ProviderConfig,
     model: &str,
     immutable_system_prefix: &str,
     dynamic_user_prompt: &str,
-    temperature: f32,
+    temperature: Option<f32>,
     max_tokens: u32,
     stream: bool,
 ) -> (String, serde_json::Value) {
@@ -487,10 +587,12 @@ pub fn build_request_payload(
                     { "role": "system", "content": immutable_system_prefix },
                     { "role": "user", "content": dynamic_user_prompt }
                 ],
-                "temperature": temperature,
                 "max_tokens": max_tokens,
                 "stream": stream
             });
+            if let Some(t) = temperature {
+                body["temperature"] = serde_json::json!(t);
+            }
             if stream {
                 body["stream_options"] = serde_json::json!({ "include_usage": true });
             }
@@ -498,19 +600,21 @@ pub fn build_request_payload(
         }
         LlmProtocol::OpenaiResponses => {
             let url = format!("{base}/responses");
-            let body = serde_json::json!({
+            let mut body = serde_json::json!({
                 "model": model,
                 "instructions": immutable_system_prefix,
                 "input": dynamic_user_prompt,
-                "temperature": temperature,
                 "max_output_tokens": max_tokens,
                 "stream": stream
             });
+            if let Some(t) = temperature {
+                body["temperature"] = serde_json::json!(t);
+            }
             (url, body)
         }
         LlmProtocol::AnthropicMessages => {
             let url = format!("{base}/messages");
-            let body = serde_json::json!({
+            let mut body = serde_json::json!({
                 "model": model,
                 "system": [
                     {
@@ -522,10 +626,12 @@ pub fn build_request_payload(
                 "messages": [
                     { "role": "user", "content": dynamic_user_prompt }
                 ],
-                "temperature": temperature,
                 "max_tokens": max_tokens,
                 "stream": stream
             });
+            if let Some(t) = temperature {
+                body["temperature"] = serde_json::json!(t);
+            }
             (url, body)
         }
         LlmProtocol::Gemini => {
@@ -535,6 +641,12 @@ pub fn build_request_payload(
                 "generateContent"
             };
             let url = format!("{base}/models/{model}:{action}");
+            let mut gen_cfg = serde_json::json!({
+                "maxOutputTokens": max_tokens
+            });
+            if let Some(t) = temperature {
+                gen_cfg["temperature"] = serde_json::json!(t);
+            }
             let body = serde_json::json!({
                 "systemInstruction": {
                     "parts": [{ "text": immutable_system_prefix }]
@@ -545,10 +657,7 @@ pub fn build_request_payload(
                         "parts": [{ "text": dynamic_user_prompt }]
                     }
                 ],
-                "generationConfig": {
-                    "temperature": temperature,
-                    "maxOutputTokens": max_tokens
-                }
+                "generationConfig": gen_cfg
             });
             (url, body)
         }

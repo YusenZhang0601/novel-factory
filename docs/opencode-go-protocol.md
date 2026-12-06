@@ -37,6 +37,9 @@ Per OpenCode Go official third-party harness guidelines:
 3. **Reasoning Field Separation**:
    - Models such as `deepseek-v4.1-flash`, `deepseek-v4-pro`, `glm-5.4`, and `kimi-k3.1-pro` emit chain-of-thought in `reasoning_content` (`reasoning_field: "reasoning_content"`).
    - Novel Factory strips `reasoning_content` cleanly before streaming prose into the editor or writing manuscripts to disk.
+4. **Deprecated `temperature` Handling**:
+   - Newer Anthropic (`claude-haiku-5-5`) and OpenAI Responses (`gpt-6-luna`) models on OpenCode Go reject the `temperature` parameter with HTTP 400 (`deprecated` / `unsupported_parameter`).
+   - Set `omit_temperature: true` on those role routes in `models.yaml` for zero-retry latency; the Rust LLM router also auto-retries without `temperature` if an upstream returns HTTP 400 mentioning `temperature`.
 
 ## 3. Prompt Cache & Usage Accounting
 

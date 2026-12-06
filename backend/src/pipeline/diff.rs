@@ -36,14 +36,19 @@ pub fn compute_diff_hunks(original: &str, revised: &str, default_reason: &str) -
             }
         }
 
+        let orig_joined = orig_lines.join("\n");
+        let rev_joined = rev_lines.join("\n");
+        if orig_joined.trim().is_empty() && rev_joined.trim().is_empty() {
+            continue;
+        }
         if !orig_lines.is_empty() || !rev_lines.is_empty() {
             hunk_idx += 1;
             hunks.push(DiffHunk {
                 id: format!("hunk_{:03}", hunk_idx),
                 start_line: if start_line == usize::MAX { 1 } else { start_line },
                 end_line: end_line.max(1),
-                original_text: orig_lines.join("\n"),
-                revised_text: rev_lines.join("\n"),
+                original_text: orig_joined,
+                revised_text: rev_joined,
                 reason: default_reason.to_string(),
             });
         }

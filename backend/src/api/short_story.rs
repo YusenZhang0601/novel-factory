@@ -128,7 +128,7 @@ pub async fn draft_short_sse(
             dynamic_user_prompt: user,
             logical_session_id: format!("nf-{id}-short"),
             temperature_override: Some(0.8),
-            max_tokens_override: Some(8192),
+            max_tokens_override: None,
             chapter_tokens_so_far: 0,
             book_max_tokens_per_chapter: 500_000,
         })

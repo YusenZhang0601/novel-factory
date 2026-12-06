@@ -49,6 +49,9 @@ pub struct ProviderConfig {
     /// Provider-scoped extra headers (never leaked to other providers)
     #[serde(default)]
     pub headers: HashMap<String, String>,
+    /// If true, never send `temperature` to this provider (e.g. reasoning/next-gen models that reject it)
+    #[serde(default)]
+    pub omit_temperature: bool,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
     #[serde(default = "default_max_retries")]
@@ -92,6 +95,9 @@ pub struct RoleRoute {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
+    /// If true, omit `temperature` parameter even if workflow specifies a default temperature_override
+    #[serde(default)]
+    pub omit_temperature: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
     #[serde(
@@ -124,6 +130,7 @@ impl ModelsConfig {
                 session_header: Some("x-opencode-session".to_string()),
                 reasoning_field: Some("reasoning_content".to_string()),
                 headers: HashMap::new(),
+                omit_temperature: false,
                 timeout_secs: 180,
                 max_retries: 3,
                 pricing_per_1m: HashMap::new(),
@@ -143,6 +150,7 @@ impl ModelsConfig {
                 session_header: Some("x-opencode-session".to_string()),
                 reasoning_field: None,
                 headers: HashMap::new(),
+                omit_temperature: false,
                 timeout_secs: 180,
                 max_retries: 3,
                 pricing_per_1m: HashMap::new(),
@@ -162,6 +170,7 @@ impl ModelsConfig {
                 session_header: None,
                 reasoning_field: Some("reasoning_content".to_string()),
                 headers: HashMap::new(),
+                omit_temperature: false,
                 timeout_secs: 180,
                 max_retries: 3,
                 pricing_per_1m: HashMap::new(),
@@ -187,6 +196,7 @@ impl ModelsConfig {
                     provider: prov.to_string(),
                     model: model.to_string(),
                     temperature: Some(temp),
+                    omit_temperature: false,
                     max_tokens: Some(8192),
                     max_chapter_tokens_budget: Some(150_000),
                 },
