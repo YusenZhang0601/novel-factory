@@ -1,0 +1,996 @@
+use crate::error::{AppError, AppResult};
+use crate::llm::{LlmRequest, StreamDelta};
+use crate::models::book::{ChapterMeta, ChapterStatus};
+use crate::models::event::{EventType, WorldEvent};
+use crate::models::plan::SceneBlueprint;
+use crate::models::review::{
+    DiffHunk, ImpactReport, InlineAnnotation, ReviewReport, RunRecord, UsageMetrics,
+};
+use crate::pipeline::context_pack::{build_context_pack_sync, ContextPack};
+use crate::pipeline::cruise::CruiseState;
+use crate::pipeline::workflows::{
+    chapter_session_id, run_adversarial_cut, run_annotate_revise, run_extract_events,
+    run_sepia_critic,
+};
+use crate::storage::{
+    atomic_write_sync,
+    book_fs::{
+        book_dir, chapter_meta_path, chapter_tokens_used_sync, list_runs_for_book_sync,
+        load_blueprint_sync, load_book_config_sync, load_canon_sync, log_run_usage_sync,
+        read_chapter_content_sync, save_chapter_draft_sync,
+    },
+    count_words,
+    events::{append_events_sync, read_events_sync},
+    sha256_hex,
+    sqlite::{
+        db_path_for, get_chapter_meta_sync, list_chapters_sync, open_db_sync, project_events_sync,
+        upsert_chapter_sync,
+    },
+};
+use crate::world::replay::analyze_chapter_impact;
+use crate::world::solver::{run_all_solvers, SolverInput};
+use crate::AppState;
+use axum::{
+    extract::{Path, Query, State},
+    response::sse::{Event as SseEvent, KeepAlive, Sse},
+    Json,
+};
+use futures_util::Stream;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::convert::Infallible;
+use utoipa::ToSchema;
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ChaptersListResponse {
+    pub chapters: Vec<ChapterMeta>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ChapterDetailResponse {
+    pub meta: ChapterMeta,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blueprint: Option<SceneBlueprint>,
+    pub runs: Vec<RunRecord>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SaveChapterRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    pub content: String,
+    #[serde(default)]
+    pub world_time: Option<f64>,
+    #[serde(default)]
+    pub pov: Option<String>,
+    #[serde(default)]
+    pub strand: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ReopenChapterRequest {
+    #[serde(default)]
+    pub acknowledge_impact: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReopenChapterResponse {
+    pub reopened: bool,
+    pub impact: ImpactReport,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ContextPackQuery {
+    #[serde(default)]
+    pub exclude_recalls: Option<String>,
+    #[serde(default)]
+    pub exclude_refs: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct DraftChapterRequest {
+    #[serde(default)]
+    pub exclude_recalls: Vec<String>,
+    #[serde(default)]
+    pub exclude_refs: Vec<String>,
+    #[serde(default)]
+    pub steering_note: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ReviewChapterRequest {
+    #[serde(default)]
+    pub run_llm_critic: bool,
+    #[serde(default)]
+    pub run_reader_sim: bool,
+    #[serde(default)]
+    pub ack_advisory_codes: Vec<String>,
+    #[serde(default)]
+    pub proposed_events: Vec<WorldEvent>,
+    #[serde(default = "default_true")]
+    pub enforce_word_count: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CutDiffRequest {
+    #[serde(default = "default_cut_words")]
+    pub target_cut_words: u32,
+}
+
+fn default_cut_words() -> u32 {
+    400
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CutDiffResponse {
+    pub run_id: String,
+    pub original: String,
+    pub revised: String,
+    pub hunks: Vec<DiffHunk>,
+    pub total_words_cut: usize,
+    pub usage: UsageMetrics,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct AnnotateReviseRequest {
+    pub annotations: Vec<InlineAnnotation>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AnnotateReviseResponse {
+    pub run_id: String,
+    pub original: String,
+    pub revised: String,
+    pub hunks: Vec<DiffHunk>,
+    pub usage: UsageMetrics,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ExtractEventsResponse {
+    pub run_id: String,
+    pub proposed_events: Vec<WorldEvent>,
+    pub solver_check: ReviewReport,
+    pub usage: UsageMetrics,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CommitChapterRequest {
+    #[serde(default)]
+    pub events: Vec<WorldEvent>,
+    #[serde(default = "default_true")]
+    pub finalize: bool,
+    #[serde(default)]
+    pub ack_advisory_codes: Vec<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CommitChapterResponse {
+    pub committed: bool,
+    pub chapter_status: ChapterStatus,
+    pub committed_events_count: usize,
+    pub sha256: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CruiseStartRequest {
+    pub start_chapter: u32,
+    pub end_chapter: u32,
+    #[serde(default)]
+    pub max_tokens_per_chapter: Option<u64>,
+    #[serde(default)]
+    pub auto_finalize: bool,
+    #[serde(default = "default_retries")]
+    pub max_retries: u32,
+}
+
+fn default_retries() -> u32 {
+    2
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CruiseSteerRequest {
+    pub instruction: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CruiseSteerResponse {
+    pub accepted: bool,
+    pub impact_note: String,
+    pub state: CruiseState,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/books/{id}/chapters",
+    params(("id" = String, Path)),
+    responses((status = 200, body = ChaptersListResponse)),
+    tag = "Studio"
+)]
+pub async fn list_chapters(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> AppResult<Json<ChaptersListResponse>> {
+    let data_dir = state.data_dir.clone();
+    let chapters = tokio::task::spawn_blocking(move || -> AppResult<Vec<ChapterMeta>> {
+        let dir = book_dir(&data_dir, &id)?;
+        let conn = open_db_sync(&db_path_for(&dir))?;
+        list_chapters_sync(&conn)
+    })
+    .await??;
+    Ok(Json(ChaptersListResponse { chapters }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/books/{id}/chapters/{n}",
+    params(("id" = String, Path), ("n" = u32, Path)),
+    responses((status = 200, body = ChapterDetailResponse)),
+    tag = "Studio"
+)]
+pub async fn get_chapter(
+    State(state): State<AppState>,
+    Path((id, n)): Path<(String, u32)>,
+) -> AppResult<Json<ChapterDetailResponse>> {
+    let data_dir = state.data_dir.clone();
+    let out = tokio::task::spawn_blocking(move || -> AppResult<ChapterDetailResponse> {
+        let dir = book_dir(&data_dir, &id)?;
+        let content = read_chapter_content_sync(&dir, n)?;
+        let conn = open_db_sync(&db_path_for(&dir))?;
+        let meta = get_chapter_meta_sync(&conn, n)?.unwrap_or_else(|| ChapterMeta {
+            chapter_index: n,
+            title: format!("第{}章", n),
+            status: ChapterStatus::Draft,
+            world_time: n as f64,
+            pov: String::new(),
+            strand: String::new(),
+            word_count: count_words(&content),
+            sha256: sha256_hex(content.as_bytes()),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            published_platform: None,
+            published_at: None,
+        });
+        let blueprint = load_blueprint_sync(&dir, n)?;
+        let runs = list_runs_for_book_sync(&dir, Some(n))?;
+        Ok(ChapterDetailResponse {
+            meta,
+            content,
+            blueprint,
+            runs,
+        })
+    })
+    .await??;
+    Ok(Json(out))
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/books/{id}/chapters/{n}",
+    params(("id" = String, Path), ("n" = u32, Path)),
+    request_body = SaveChapterRequest,
+    responses((status = 200, body = ChapterMeta)),
+    tag = "Studio"
+)]
+pub async fn put_chapter(
+    State(state): State<AppState>,
+    Path((id, n)): Path<(String, u32)>,
+    Json(req): Json<SaveChapterRequest>,
+) -> AppResult<Json<ChapterMeta>> {
+    let lock = state.locks.lock_for(&id).await;
+    let _guard = lock.lock().await;
+    let data_dir = state.data_dir.clone();
+    let meta = tokio::task::spawn_blocking(move || -> AppResult<ChapterMeta> {
+        let dir = book_dir(&data_dir, &id)?;
+        save_chapter_draft_sync(
+            &dir,
+            n,
+            req.title,
+            &req.content,
+            req.world_time,
+            req.pov,
+            req.strand,
+        )
+    })
+    .await??;
+    Ok(Json(meta))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/books/{id}/chapters/{n}/reopen",
+    params(("id" = String, Path), ("n" = u32, Path)),
+    request_body = ReopenChapterRequest,
+    responses((status = 200, body = ReopenChapterResponse)),
+    tag = "Studio"
+)]
+pub async fn reopen_chapter(
+    State(state): State<AppState>,
+    Path((id, n)): Path<(String, u32)>,
+    Json(req): Json<ReopenChapterRequest>,
+) -> AppResult<Json<ReopenChapterResponse>> {
+    let lock = state.locks.lock_for(&id).await;
+    let _guard = lock.lock().await;
+    let data_dir = state.data_dir.clone();
+
+    let out = tokio::task::spawn_blocking(move || -> AppResult<ReopenChapterResponse> {
+        let dir = book_dir(&data_dir, &id)?;
+        let mut conn = open_db_sync(&db_path_for(&dir))?;
+        let existing = get_chapter_meta_sync(&conn, n)?
+            .ok_or_else(|| AppError::NotFound(format!("Chapter {} not found", n)))?;
+        if existing.status == ChapterStatus::PublishedFrozen {
+            return Err(AppError::conflict(
+                "CHAPTER_PUBLISHED_FROZEN",
+                format!(
+                    "Chapter {} is published_frozen and cannot be reopened",
+                    n
+                ),
+            ));
+        }
+
+        let events = read_events_sync(&dir.join("events.jsonl"))?;
+        let impact = analyze_chapter_impact(&events, n);
+
+        if !impact.affected_chapters.is_empty() && !req.acknowledge_impact {
+            return Err(AppError::unprocessable(
+                "IMPACT_ACK_REQUIRED",
+                format!(
+                    "Reopening chapter {} affects {} downstream chapter(s); pass acknowledge_impact=true to proceed",
+                    n,
+                    impact.affected_chapters.len()
+                ),
+                Some(serde_json::to_value(&impact)?),
+            ));
+        }
+
+        let content = read_chapter_content_sync(&dir, n)?;
+        let mut updated = existing;
+        updated.status = ChapterStatus::Draft;
+        updated.updated_at = chrono::Utc::now().to_rfc3339();
+
+        // Append durable reopen event to events.jsonl so deleting & rebuilding state.db preserves Draft status!
+        let reopen_ev = WorldEvent::new(
+            EventType::ChapterSummary,
+            n,
+            updated.world_time,
+            format!("Reopened chapter {:03} to draft for revision", n),
+            serde_json::json!({
+                "title": updated.title,
+                "pov": updated.pov,
+                "strand": updated.strand,
+                "status": ChapterStatus::Draft.as_str(),
+                "reopened": true,
+            }),
+        );
+        append_events_sync(&dir.join("events.jsonl"), std::slice::from_ref(&reopen_ev))?;
+        atomic_write_sync(&chapter_meta_path(&dir, n), &serde_json::to_vec_pretty(&updated)?)?;
+        upsert_chapter_sync(&mut conn, &updated, &content)?;
+        project_events_sync(&mut conn, std::slice::from_ref(&reopen_ev))?;
+
+        Ok(ReopenChapterResponse {
+            reopened: true,
+            impact,
+        })
+    })
+    .await??;
+
+    Ok(Json(out))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/books/{id}/chapters/{n}/context-pack",
+    params(
+        ("id" = String, Path),
+        ("n" = u32, Path),
+        ("exclude_recalls" = Option<String>, Query),
+        ("exclude_refs" = Option<String>, Query)
+    ),
+    responses((status = 200, body = ContextPack)),
+    tag = "Studio"
+)]
+pub async fn get_context_pack(
+    State(state): State<AppState>,
+    Path((id, n)): Path<(String, u32)>,
+    Query(q): Query<ContextPackQuery>,
+) -> AppResult<Json<ContextPack>> {
+    let data_dir = state.data_dir.clone();
+    let snap = state.config.snapshot();
+    let excl_recalls: HashSet<String> = q
+        .exclude_recalls
+        .unwrap_or_default()
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .collect();
+    let excl_refs: HashSet<String> = q
+        .exclude_refs
+        .unwrap_or_default()
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .collect();
+
+    let pack = tokio::task::spawn_blocking(move || -> AppResult<ContextPack> {
+        let dir = book_dir(&data_dir, &id)?;
+        build_context_pack_sync(&data_dir, &dir, &snap, n, &excl_recalls, &excl_refs, None)
+    })
+    .await??;
+
+    Ok(Json(pack))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/books/{id}/chapters/{n}/draft",
+    params(("id" = String, Path), ("n" = u32, Path)),
+    request_body = DraftChapterRequest,
+    responses((status = 200, description = "SSE stream of drafted chapter tokens")),
+    tag = "Studio"
+)]
+pub async fn draft_chapter_sse(
+    State(state): State<AppState>,
+    Path((id, n)): Path<(String, u32)>,
+    Json(req): Json<DraftChapterRequest>,
+) -> AppResult<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>> {
+    let data_dir = state.data_dir.clone();
+    let snap = state.config.snapshot();
+    let excl_recalls: HashSet<String> = req.exclude_recalls.into_iter().collect();
+    let excl_refs: HashSet<String> = req.exclude_refs.into_iter().collect();
+    let steering = req.steering_note.clone();
+    let id_c = id.clone();
+
+    let (bdir, pack, book_cfg, used_tokens) =
+        tokio::task::spawn_blocking(move || -> AppResult<_> {
+            let dir = book_dir(&data_dir, &id_c)?;
+            let conn = open_db_sync(&db_path_for(&dir))?;
+            if let Some(meta) = get_chapter_meta_sync(&conn, n)? {
+                if meta.status == ChapterStatus::PublishedFrozen {
+                    return Err(AppError::conflict(
+                        "CHAPTER_PUBLISHED_FROZEN",
+                        format!("Chapter {} is published_frozen and cannot be drafted over", n),
+                    ));
+                }
+                if meta.status == ChapterStatus::Finalized {
+                    return Err(AppError::conflict(
+                        "CHAPTER_FINALIZED_REOPEN_REQUIRED",
+                        format!("Chapter {} is finalized; reopen with impact analysis before drafting", n),
+                    ));
+                }
+            }
+            let cfg = load_book_config_sync(&dir)?;
+            let used = chapter_tokens_used_sync(&dir, n);
+            let pack = build_context_pack_sync(
+                &data_dir,
+                &dir,
+                &snap,
+                n,
+                &excl_recalls,
+                &excl_refs,
+                steering.as_deref(),
+            )?;
+            Ok((dir, pack, cfg, used))
+        })
+        .await??;
+
+    let (prefix, suffix) = pack.render_prompts();
+    let role = req.role.unwrap_or_else(|| "writer".to_string());
+    let mut rx = state
+        .llm
+        .stream_complete(LlmRequest {
+            role,
+            immutable_system_prefix: prefix,
+            dynamic_user_prompt: suffix,
+            logical_session_id: chapter_session_id(&id, n),
+            temperature_override: None,
+            max_tokens_override: None,
+            chapter_tokens_so_far: used_tokens,
+            book_max_tokens_per_chapter: book_cfg.max_tokens_per_chapter,
+        })
+        .await?;
+
+    let locks = state.locks.clone();
+    let prefix_hash = pack.prefix_hash.clone();
+    let est_hit = pack.estimated_cache_hit_pct;
+
+    let stream = async_stream::stream! {
+        let meta_payload = serde_json::json!({
+            "book_id": id,
+            "chapter_index": n,
+            "prefix_hash": prefix_hash,
+            "estimated_cache_hit_pct": est_hit
+        });
+        yield Ok(SseEvent::default().event("meta").data(meta_payload.to_string()));
+
+        let mut acc = String::new();
+        while let Some(delta) = rx.recv().await {
+            match delta {
+                StreamDelta::Token(t) => {
+                    acc.push_str(&t);
+                    let data = serde_json::json!({ "text": t }).to_string();
+                    yield Ok(SseEvent::default().event("token").data(data));
+                }
+                StreamDelta::Reasoning(_) => {
+                    // Reasoning content is cleanly separated from prose output!
+                }
+                StreamDelta::Done(resp) => {
+                    let final_text = if resp.content.is_empty() { acc.clone() } else { resp.content };
+                    let words = count_words(&final_text);
+                    let lock = locks.lock_for(&id).await;
+                    let _guard = lock.lock().await;
+                    let bdir_s = bdir.clone();
+                    let id_s = id.clone();
+                    let text_s = final_text.clone();
+                    let usage_s = resp.usage.clone();
+
+                    let run_id = tokio::task::spawn_blocking(move || -> String {
+                        let _ = save_chapter_draft_sync(&bdir_s, n, None, &text_s, None, None, None);
+                        log_run_usage_sync(&bdir_s, &id_s, Some(n), "draft_sse", &usage_s, "ok")
+                            .map(|r| r.run_id)
+                            .unwrap_or_default()
+                    })
+                    .await
+                    .unwrap_or_default();
+
+                    let done_payload = serde_json::json!({
+                        "content": final_text,
+                        "word_count": words,
+                        "usage": resp.usage,
+                        "run_id": run_id
+                    });
+                    yield Ok(SseEvent::default().event("done").data(done_payload.to_string()));
+                }
+                StreamDelta::Error(msg) => {
+                    // Crash-safe partial draft persistence so interrupted drafts are never lost!
+                    if !acc.trim().is_empty() {
+                        let lock = locks.lock_for(&id).await;
+                        let _guard = lock.lock().await;
+                        let bdir_s = bdir.clone();
+                        let partial = acc.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            save_chapter_draft_sync(&bdir_s, n, None, &partial, None, None, None)
+                        })
+                        .await;
+                    }
+                    let err_payload = serde_json::json!({ "message": msg }).to_string();
+                    yield Ok(SseEvent::default().event("error").data(err_payload));
+                }
+            }
+        }
+    };
+
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/books/{id}/chapters/{n}/review",
+    params(("id" = String, Path), ("n" = u32, Path)),
+    request_body = ReviewChapterRequest,
+    responses((status = 200, body = ReviewReport)),
+    tag = "Studio"
+)]
+pub async fn review_chapter(
+    State(state): State<AppState>,
+    Path((id, n)): Path<(String, u32)>,
+    Json(req): Json<ReviewChapterRequest>,
+) -> AppResult<Json<ReviewReport>> {
+    let data_dir = state.data_dir.clone();
+    let id_c = id.clone();
+    let ack_c = req.ack_advisory_codes.clone();
+    let prop_c = req.proposed_events.clone();
+    let enforce_wc = req.enforce_word_count;
+
+    let (mut report, draft_text) =
+        tokio::task::spawn_blocking(move || -> AppResult<(ReviewReport, String)> {
+            let dir = book_dir(&data_dir, &id_c)?;
+            let book_cfg = load_book_config_sync(&dir)?;
+            let canon = load_canon_sync(&dir)?;
+            let events = read_events_sync(&dir.join("events.jsonl"))?;
+            let conn = open_db_sync(&db_path_for(&dir))?;
+            let chapters = list_chapters_sync(&conn)?;
+            let bp = load_blueprint_sync(&dir, n)?;
+            let draft = read_chapter_content_sync(&dir, n)?;
+            let world_time = bp
+                .as_ref()
+                .map(|b| b.world_time)
+                .or_else(|| chapters.iter().find(|c| c.chapter_index == n).map(|c| c.world_time))
+                .unwrap_or(n as f64);
+
+            let rep = run_all_solvers(&SolverInput {
+                book_cfg: &book_cfg,
+                canon: &canon,
+                existing_events: &events,
+                existing_chapters: &chapters,
+                chapter_index: n,
+                world_time,
+                blueprint: bp.as_ref(),
+                draft_text: &draft,
+                proposed_events: &prop_c,
+                ack_advisory_codes: &ack_c,
+                enforce_word_count: enforce_wc,
+            });
+            Ok((rep, draft))
+        })
+        .await??;
+
+    if req.run_llm_critic && !draft_text.trim().is_empty() {
+        let (passes, reactions, usage) = run_sepia_critic(
+            &state.data_dir,
+            &state.config,
+            &state.llm,
+            &id,
+            n,
+            &draft_text,
+            req.run_reader_sim,
+        )
+        .await?;
+        report.sepia_passes = Some(passes);
+        report.reader_reactions = reactions;
+        report.usage = Some(usage);
+    }
+
+    Ok(Json(report))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/books/{id}/chapters/{n}/cut-diff",
+    params(("id" = String, Path), ("n" = u32, Path)),
+    request_body = CutDiffRequest,
+    responses((status = 200, body = CutDiffResponse)),
+    tag = "Studio"
+)]
+pub async fn cut_diff_chapter(
+    State(state): State<AppState>,
+    Path((id, n)): Path<(String, u32)>,
+    Json(req): Json<CutDiffRequest>,
+) -> AppResult<Json<CutDiffResponse>> {
+    let (run_id, original, revised, hunks, total_words_cut, usage) = run_adversarial_cut(
+        &state.data_dir,
+        &state.config,
+        &state.llm,
+        &id,
+        n,
+        req.target_cut_words,
+    )
+    .await?;
+    Ok(Json(CutDiffResponse {
+        run_id,
+        original,
+        revised,
+        hunks,
+        total_words_cut,
+        usage,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/books/{id}/chapters/{n}/annotate-revise",
+    params(("id" = String, Path), ("n" = u32, Path)),
+    request_body = AnnotateReviseRequest,
+    responses((status = 200, body = AnnotateReviseResponse)),
+    tag = "Studio"
+)]
+pub async fn annotate_revise_chapter(
+    State(state): State<AppState>,
+    Path((id, n)): Path<(String, u32)>,
+    Json(req): Json<AnnotateReviseRequest>,
+) -> AppResult<Json<AnnotateReviseResponse>> {
+    let (run_id, original, revised, hunks, usage) = run_annotate_revise(
+        &state.data_dir,
+        &state.config,
+        &state.llm,
+        &id,
+        n,
+        &req.annotations,
+    )
+    .await?;
+    Ok(Json(AnnotateReviseResponse {
+        run_id,
+        original,
+        revised,
+        hunks,
+        usage,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/books/{id}/chapters/{n}/extract-events",
+    params(("id" = String, Path), ("n" = u32, Path)),
+    responses((status = 200, body = ExtractEventsResponse)),
+    tag = "Studio"
+)]
+pub async fn extract_events_chapter(
+    State(state): State<AppState>,
+    Path((id, n)): Path<(String, u32)>,
+) -> AppResult<Json<ExtractEventsResponse>> {
+    let (run_id, proposed_events, solver_check, usage) =
+        run_extract_events(&state.data_dir, &state.config, &state.llm, &id, n).await?;
+    Ok(Json(ExtractEventsResponse {
+        run_id,
+        proposed_events,
+        solver_check,
+        usage,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/books/{id}/chapters/{n}/commit",
+    params(("id" = String, Path), ("n" = u32, Path)),
+    request_body = CommitChapterRequest,
+    responses((status = 200, body = CommitChapterResponse)),
+    tag = "Studio"
+)]
+pub async fn commit_chapter(
+    State(state): State<AppState>,
+    Path((id, n)): Path<(String, u32)>,
+    Json(req): Json<CommitChapterRequest>,
+) -> AppResult<Json<CommitChapterResponse>> {
+    let lock = state.locks.lock_for(&id).await;
+    let _guard = lock.lock().await;
+    let data_dir = state.data_dir.clone();
+
+    let out = tokio::task::spawn_blocking(move || -> AppResult<CommitChapterResponse> {
+        let dir = book_dir(&data_dir, &id)?;
+        let mut conn = open_db_sync(&db_path_for(&dir))?;
+        let existing_meta = get_chapter_meta_sync(&conn, n)?;
+        if let Some(ref em) = existing_meta {
+            if em.status == ChapterStatus::PublishedFrozen {
+                return Err(AppError::conflict(
+                    "CHAPTER_PUBLISHED_FROZEN",
+                    format!("Chapter {} is published_frozen and cannot be committed", n),
+                ));
+            }
+        }
+
+        let book_cfg = load_book_config_sync(&dir)?;
+        let canon = load_canon_sync(&dir)?;
+        let existing_events = read_events_sync(&dir.join("events.jsonl"))?;
+        let existing_chapters = list_chapters_sync(&conn)?;
+        let bp = load_blueprint_sync(&dir, n)?;
+        let draft = read_chapter_content_sync(&dir, n)?;
+        let world_time = bp
+            .as_ref()
+            .map(|b| b.world_time)
+            .or_else(|| existing_meta.as_ref().map(|m| m.world_time))
+            .unwrap_or(n as f64);
+
+        // Enforce ALL 5 Deterministic World-Law Conservation Solvers before atomic commit!
+        let report = run_all_solvers(&SolverInput {
+            book_cfg: &book_cfg,
+            canon: &canon,
+            existing_events: &existing_events,
+            existing_chapters: &existing_chapters,
+            chapter_index: n,
+            world_time,
+            blueprint: bp.as_ref(),
+            draft_text: &draft,
+            proposed_events: &req.events,
+            ack_advisory_codes: &req.ack_advisory_codes,
+            enforce_word_count: false,
+        });
+
+        if !report.passed_blocking {
+            return Err(AppError::unprocessable(
+                "BLOCKING_SOLVER_VIOLATION",
+                format!(
+                    "Commit rejected: {} blocking World-Law conservation violation(s) remain",
+                    report.blocking.len()
+                ),
+                Some(serde_json::to_value(&report)?),
+            ));
+        }
+
+        let mut events_to_write = req.events;
+        for ev in &mut events_to_write {
+            ev.chapter_index = n;
+            if ev.id.is_empty() {
+                ev.id = uuid::Uuid::new_v4().to_string();
+            }
+            if ev.created_at.is_empty() {
+                ev.created_at = chrono::Utc::now().to_rfc3339();
+            }
+        }
+
+        let new_status = if req.finalize {
+            ChapterStatus::Finalized
+        } else {
+            ChapterStatus::Draft
+        };
+
+        let sha = sha256_hex(draft.as_bytes());
+        let title = existing_meta
+            .as_ref()
+            .map(|m| m.title.clone())
+            .or_else(|| bp.as_ref().map(|b| b.title.clone()))
+            .unwrap_or_else(|| format!("第{}章", n));
+
+        if req.finalize
+            && !events_to_write
+                .iter()
+                .any(|e| e.event_type == EventType::ChapterSummary)
+        {
+            let summary_text = req
+                .summary
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| draft.chars().take(180).collect());
+            events_to_write.push(WorldEvent::new(
+                EventType::ChapterSummary,
+                n,
+                world_time,
+                summary_text,
+                serde_json::json!({
+                    "title": title,
+                    "pov": bp.as_ref().map(|b| b.pov.clone()).unwrap_or_default(),
+                    "strand": bp.as_ref().map(|b| b.strand.clone()).unwrap_or_default(),
+                    "status": new_status.as_str(),
+                    "sha256": sha,
+                }),
+            ));
+        }
+
+        append_events_sync(&dir.join("events.jsonl"), &events_to_write)?;
+
+        let meta = ChapterMeta {
+            chapter_index: n,
+            title,
+            status: new_status.clone(),
+            world_time,
+            pov: bp
+                .as_ref()
+                .map(|b| b.pov.clone())
+                .or_else(|| existing_meta.as_ref().map(|m| m.pov.clone()))
+                .unwrap_or_default(),
+            strand: bp
+                .as_ref()
+                .map(|b| b.strand.clone())
+                .or_else(|| existing_meta.as_ref().map(|m| m.strand.clone()))
+                .unwrap_or_default(),
+            word_count: count_words(&draft),
+            sha256: sha.clone(),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            published_platform: None,
+            published_at: None,
+        };
+        atomic_write_sync(&chapter_meta_path(&dir, n), &serde_json::to_vec_pretty(&meta)?)?;
+        upsert_chapter_sync(&mut conn, &meta, &draft)?;
+        project_events_sync(&mut conn, &events_to_write)?;
+
+        Ok(CommitChapterResponse {
+            committed: true,
+            chapter_status: new_status,
+            committed_events_count: events_to_write.len(),
+            sha256: sha,
+        })
+    })
+    .await??;
+
+    Ok(Json(out))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/books/{id}/cruise/start",
+    params(("id" = String, Path)),
+    request_body = CruiseStartRequest,
+    responses((status = 200, body = CruiseState)),
+    tag = "Cruise"
+)]
+pub async fn cruise_start(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<CruiseStartRequest>,
+) -> AppResult<Json<CruiseState>> {
+    if req.start_chapter == 0 || req.end_chapter < req.start_chapter {
+        return Err(AppError::BadRequest(
+            "Invalid chapter range for Auto Cruise".to_string(),
+        ));
+    }
+    let st = state
+        .cruise
+        .start(
+            state.data_dir.clone(),
+            state.config.clone(),
+            state.llm.clone(),
+            state.locks.clone(),
+            id,
+            req.start_chapter,
+            req.end_chapter,
+            req.max_tokens_per_chapter,
+            req.auto_finalize,
+            req.max_retries,
+        )
+        .await;
+    Ok(Json(st))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/books/{id}/cruise/status",
+    params(("id" = String, Path)),
+    responses((status = 200, body = CruiseState)),
+    tag = "Cruise"
+)]
+pub async fn cruise_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> AppResult<Json<CruiseState>> {
+    Ok(Json(state.cruise.status(&id).await))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/books/{id}/cruise/pause",
+    params(("id" = String, Path)),
+    responses((status = 200, body = CruiseState)),
+    tag = "Cruise"
+)]
+pub async fn cruise_pause(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> AppResult<Json<CruiseState>> {
+    Ok(Json(state.cruise.pause(&id, None).await))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/books/{id}/cruise/resume",
+    params(("id" = String, Path)),
+    responses((status = 200, body = CruiseState)),
+    tag = "Cruise"
+)]
+pub async fn cruise_resume(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> AppResult<Json<CruiseState>> {
+    Ok(Json(state.cruise.resume(&id).await))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/books/{id}/cruise/stop",
+    params(("id" = String, Path)),
+    responses((status = 200, body = CruiseState)),
+    tag = "Cruise"
+)]
+pub async fn cruise_stop(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> AppResult<Json<CruiseState>> {
+    Ok(Json(state.cruise.stop(&id).await))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/books/{id}/cruise/steer",
+    params(("id" = String, Path)),
+    request_body = CruiseSteerRequest,
+    responses((status = 200, body = CruiseSteerResponse)),
+    tag = "Cruise"
+)]
+pub async fn cruise_steer(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<CruiseSteerRequest>,
+) -> AppResult<Json<CruiseSteerResponse>> {
+    let st = state.cruise.steer(&id, req.instruction).await;
+    Ok(Json(CruiseSteerResponse {
+        accepted: true,
+        impact_note: format!(
+            "Queued for next chapter boundary (current_chapter={}); canon remains intact.",
+            st.current_chapter
+        ),
+        state: st,
+    }))
+}

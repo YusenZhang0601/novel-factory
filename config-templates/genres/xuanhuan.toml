@@ -1,0 +1,36 @@
+# Genre Craft Pack: Xuanhuan / Xianxia / 玄幻修真
+
+[genre]
+id = "xuanhuan"
+name = "玄幻修真"
+description = "以清晰力量体系、等价代价法则、宗门/界域资源争夺与境界突破为骨架的长篇工艺。"
+
+[pacing]
+default_arc_chapters = 10
+target_words_min = 3500
+target_words_max = 5500
+in_scene_ratio = 0.75
+world_tick_interval_days = 15.0
+
+[strands]
+quest = 0.60          # 历练、破境、秘境探索与主线强敌
+fire = 0.20           # 同门羁绊、因果承诺、宿敌惺惺相惜
+constellation = 0.20  # 宗门格局、灵脉资源、古史秘密与法则真相
+
+[hooks]
+preferred_types = [
+  "power_price_reveal",  # 揭示神通或奇遇背后的真实代价
+  "realm_threshold",     # 破境临界点遭遇外敌或心魔干扰
+  "artifact_origin",     # 唯一法宝/传承牵出跨代旧案
+  "faction_escalation",  # 小摩擦触发背后大势力注意
+  "reversal_payoff",     # 长期隐忍与筹谋迎来精准兑现
+]
+
+[craft_guidance]
+sensory_anchors = ["灵气冷暖", "丹药气味", "阵纹光泽", "招式破风声", "伤势后遗"]
+dialogue_style = "按境界、出身与门派分清语态：散修务实警惕，宗门长老克制威严，古修言简意深。"
+world_law_focus = [
+  "力量体系遵循硬边界与等价代价，奇遇解决手段须有前置铺垫",
+  "跨洲遁速、传讯玉简距离与寿元年龄严格服从 world_laws.toml",
+  "唯一秘宝与消耗性灵材严格守恒",
+]

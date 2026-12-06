@@ -1,0 +1,90 @@
+# Spatial Topology Graph & Minimum Travel-Time Matrix (CFL Solver)
+# Deserializes directly into `LocationGraph` in the Rust kernel.
+
+time_unit = "days"  # "days" or "hours"
+
+[[nodes]]
+id = "cangming_capital"
+name = "临溟京"
+aliases = ["京师", "临溟"]
+region = "中枢"
+controlling_faction = "imperial_court"
+features = "运河终点，户部、都察院与内廷盐策总署驻地，温润多雾"
+status = "active"
+
+[[nodes]]
+id = "huaian_salt_office"
+name = "淮安盐运司"
+aliases = ["淮安", "两淮盐司"]
+region = "江淮"
+controlling_faction = "salt_commission"
+features = "天下盐引勘核枢纽，囤盐十万引，商帮与官吏盘根错节"
+status = "active"
+
+[[nodes]]
+id = "donghai_port"
+name = "东海青礁港"
+aliases = ["青礁港", "青礁"]
+region = "海疆"
+controlling_faction = "maritime_guild"
+features = "深水良港，明面受海禁巡检约束，暗中通番走私与私盐集散"
+status = "active"
+
+[[nodes]]
+id = "north_garrison"
+name = "北溟水师营"
+aliases = ["北溟营", "北溟水师"]
+region = "北疆"
+controlling_faction = "coastal_navy"
+features = "防倭巡海主力水师驻防处，军饷极度依赖朝廷盐课拨付"
+status = "active"
+
+# Minimum travel durations in hours (used by Dijkstra CFL Reachability Solver)
+[[edges]]
+from = "cangming_capital"
+to = "huaian_salt_office"
+mode = "fast_courier"
+min_hours = 60.0
+bidirectional = true
+
+[[edges]]
+from = "cangming_capital"
+to = "huaian_salt_office"
+mode = "normal"
+min_hours = 144.0
+bidirectional = true
+
+[[edges]]
+from = "huaian_salt_office"
+to = "donghai_port"
+mode = "fast_courier"
+min_hours = 36.0
+bidirectional = true
+
+[[edges]]
+from = "huaian_salt_office"
+to = "donghai_port"
+mode = "normal"
+min_hours = 72.0
+bidirectional = true
+
+[[edges]]
+from = "cangming_capital"
+to = "north_garrison"
+mode = "fast_courier"
+min_hours = 84.0
+bidirectional = true
+
+[[edges]]
+from = "cangming_capital"
+to = "north_garrison"
+mode = "army"
+min_hours = 336.0
+bidirectional = true
+
+[[edges]]
+from = "donghai_port"
+to = "north_garrison"
+mode = "ship"
+min_hours = 72.0
+bidirectional = true

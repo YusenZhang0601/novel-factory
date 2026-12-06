@@ -1,0 +1,9 @@
+# Novel Factory — Local Publisher Bridge Configuration Example
+# Copy to `.novel-factory.yaml` in your local publishing workspace (gitignored).
+# NEVER commit private server IPs or API tokens to a public repository.
+
+server_url: "http://127.0.0.1:8080"
+api_key_env: "NOVEL_FACTORY_API_KEY"
+book_id: "salt_and_tide"
+platform: "tomato"
+staging_dir: "./staging"

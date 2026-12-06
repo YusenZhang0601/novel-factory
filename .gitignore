@@ -1,0 +1,17 @@
+# Build artifacts
+/backend/target/
+/frontend/node_modules/
+/frontend/dist/
+*.log
+
+# Local runtime data & secrets (NEVER commit!)
+/data/
+.env
+.env.*
+!.env.example
+secrets.*
+*.db
+*.db-wal
+*.db-shm
+*.jsonl
+.DS_Store

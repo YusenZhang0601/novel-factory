@@ -1,0 +1,40 @@
+# Novel Factory — Single-Container Production Docker Compose
+# Usage:
+#   cp deploy/.env.example deploy/.env
+#   # Fill in at least one provider API key in deploy/.env
+#   docker compose -f deploy/docker-compose.yml up -d --build
+
+services:
+  novel-factory:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: novel-factory:latest
+    container_name: novel-factory
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"
+    ports:
+      - "${NOVEL_FACTORY_PORT:-8080}:8080"
+    env_file:
+      - .env
+    environment:
+      NOVEL_FACTORY_DATA_DIR: /data
+      NOVEL_FACTORY_HOST: 0.0.0.0
+      NOVEL_FACTORY_PORT: 8080
+      NOVEL_FACTORY_BIND: 0.0.0.0:8080
+      RUST_LOG: "${RUST_LOG:-info}"
+    volumes:
+      - "${NOVEL_FACTORY_DATA_PATH:-./data}:/data"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1,0 +1,55 @@
+# World Laws — Immutable Initial & Boundary Conditions (Fabula)
+# Deserializes directly into `WorldLaws` in the Rust kernel.
+
+world_name = "大汐朝"
+setting_type = "historical_intrigue"
+allow_instant_travel = false
+allow_instant_comms = false
+default_comms_mode = "fast_courier"
+default_travel_mode = "normal"
+
+forbidden_terms = [
+  "电报",
+  "火车",
+  "蒸汽机",
+  "量化",
+]
+
+[calendar]
+era_name = "永潮"
+epoch_year = 1412
+days_per_year = 365.0
+age_mode = "nominal_sui"  # "nominal_sui" (虚岁) or "exact_years"
+
+[metadata]
+currency_unit = "库平白银两"
+exchange_rate = "一两折铜钱一千二百文"
+season_notes = "夏秋西南风北上顺流，冬春东北风南下顺流"
+
+[[rules]]
+id = "law_salt_monopoly"
+name = "官盐引票铁律"
+category = "institution"
+description = "凡大汐朝疆内贩盐逾五十斤者，必持户部勘合与两淮盐运司双印盐引；私盐一经水师拿获，船货充公，主谋流三千里。"
+hard_constraint = true
+
+[[rules]]
+id = "law_monsoon_navigation"
+name = "季风海运窗口"
+category = "physical"
+description = "东南洋远航受季风约束：夏秋西南风北上顺流，冬春东北风南下顺流；逆风硬闯外海航程翻倍且折损率超三成。"
+hard_constraint = true
+
+[[rules]]
+id = "law_silver_currency"
+name = "银钱折算与火耗"
+category = "economy"
+description = "官库以库平白银计账，州县解银入京须缴火耗银，地方实收与户部账面常存差额。"
+hard_constraint = true
+
+[[rules]]
+id = "law_mortality"
+name = "凡躯生死守恒"
+category = "biological"
+description = "角色伤重失血或中毒后须经真实医治与恢复周期，已确认死亡角色永不复生。"
+hard_constraint = true

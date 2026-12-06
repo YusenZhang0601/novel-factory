@@ -1,0 +1,177 @@
+@import "tailwindcss";
+
+:root {
+  --nf-bg: #faf8f5;
+  --nf-surface: #ffffff;
+  --nf-surface-2: #f4f0e8;
+  --nf-surface-3: #ebe4d8;
+  --nf-border: #e5ded3;
+  --nf-border-strong: #d0c6b7;
+  --nf-ink: #1e1b18;
+  --nf-ink-secondary: #5c544b;
+  --nf-ink-muted: #847a6e;
+  --nf-accent: #b84a27;
+  --nf-accent-hover: #9e3d1e;
+  --nf-accent-soft: #f9e6de;
+  --nf-jade: #1b7355;
+  --nf-jade-soft: #e3f4ec;
+  --nf-amber: #a86b15;
+  --nf-amber-soft: #fcf1dc;
+  --nf-crimson: #b91c1c;
+  --nf-crimson-soft: #fee8e8;
+  --nf-frozen: #344d7e;
+  --nf-frozen-soft: #e6edf8;
+  --nf-prefix-bg: #f0f5f2;
+  --nf-prefix-border: #b8d8c8;
+  --nf-suffix-bg: #faf4ea;
+  --nf-suffix-border: #e5cea6;
+}
+
+.dark {
+  --nf-bg: #131210;
+  --nf-surface: #1b1916;
+  --nf-surface-2: #24211d;
+  --nf-surface-3: #2e2a24;
+  --nf-border: #312c26;
+  --nf-border-strong: #463f36;
+  --nf-ink: #f1ede6;
+  --nf-ink-secondary: #b9b0a3;
+  --nf-ink-muted: #8b8276;
+  --nf-accent: #e06d44;
+  --nf-accent-hover: #ee825b;
+  --nf-accent-soft: rgba(224, 109, 68, 0.16);
+  --nf-jade: #34d399;
+  --nf-jade-soft: rgba(52, 211, 153, 0.14);
+  --nf-amber: #fbbf24;
+  --nf-amber-soft: rgba(251, 191, 36, 0.14);
+  --nf-crimson: #f87171;
+  --nf-crimson-soft: rgba(248, 113, 113, 0.14);
+  --nf-frozen: #93b4f5;
+  --nf-frozen-soft: rgba(147, 180, 245, 0.14);
+  --nf-prefix-bg: rgba(52, 211, 153, 0.08);
+  --nf-prefix-border: rgba(52, 211, 153, 0.28);
+  --nf-suffix-bg: rgba(251, 191, 36, 0.08);
+  --nf-suffix-border: rgba(251, 191, 36, 0.28);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", sans-serif;
+  background-color: var(--nf-bg);
+  color: var(--nf-ink);
+  margin: 0;
+}
+
+.nf-serif {
+  font-family: "Noto Serif SC", "Songti SC", "STSong", Georgia, Cambria, serif;
+}
+
+.nf-mono {
+  font-family: "JetBrains Mono", "SFMono-Regular", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+/* Custom thin scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--nf-border-strong);
+  border-radius: 9999px;
+}
+
+/* Reusable semantic surfaces */
+.nf-card {
+  background-color: var(--nf-surface);
+  border: 1px solid var(--nf-border);
+  border-radius: 0.75rem;
+}
+
+.nf-input {
+  background-color: var(--nf-surface);
+  border: 1px solid var(--nf-border-strong);
+  color: var(--nf-ink);
+  border-radius: 0.5rem;
+  padding: 0.45rem 0.7rem;
+  font-size: 0.875rem;
+  line-height: 1.35;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+.nf-input:focus {
+  outline: none;
+  border-color: var(--nf-accent);
+  box-shadow: 0 0 0 2px var(--nf-accent-soft);
+}
+.nf-input:disabled,
+.nf-input[readonly] {
+  opacity: 0.72;
+  background-color: var(--nf-surface-2);
+  cursor: not-allowed;
+}
+
+.nf-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  border-radius: 0.5rem;
+  padding: 0.45rem 0.8rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  border: 1px solid var(--nf-border-strong);
+  background-color: var(--nf-surface);
+  color: var(--nf-ink);
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  white-space: nowrap;
+}
+.nf-btn:hover:not(:disabled) {
+  background-color: var(--nf-surface-2);
+}
+.nf-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.nf-btn-primary {
+  background-color: var(--nf-accent);
+  border-color: var(--nf-accent);
+  color: #ffffff;
+}
+.nf-btn-primary:hover:not(:disabled) {
+  background-color: var(--nf-accent-hover);
+  border-color: var(--nf-accent-hover);
+}
+
+.nf-btn-jade {
+  background-color: var(--nf-jade);
+  border-color: var(--nf-jade);
+  color: #ffffff;
+}
+.nf-btn-jade:hover:not(:disabled) {
+  opacity: 0.92;
+}
+
+.nf-btn-danger {
+  background-color: var(--nf-crimson-soft);
+  border-color: var(--nf-crimson);
+  color: var(--nf-crimson);
+}
+.nf-btn-danger:hover:not(:disabled) {
+  opacity: 0.88;
+}
+
+.nf-btn-ghost {
+  background-color: transparent;
+  border-color: transparent;
+}
+.nf-btn-ghost:hover:not(:disabled) {
+  background-color: var(--nf-surface-2);
+}

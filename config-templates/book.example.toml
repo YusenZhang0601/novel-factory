@@ -1,0 +1,57 @@
+# Novel Factory — Per-Book Configuration Example
+# Place at `/data/books/{book_id}/book.toml`. Hot-reloaded without restart.
+
+id = "salt_and_tide"
+title = "沧溟盐策"
+kind = "long_form"                 # "long_form" | "short_story"
+genre = "historical_intrigue"
+author = "Author Name"
+description = "大汐朝海疆盐政与暗潮：一部以财政、水驿光锥与制度博弈驱动的长篇权谋示例。"
+
+# Word count & typography bounds
+min_words = 3500
+max_words = 6000
+zero_blank_lines_in_narrative = true  # Rule 152: tight narrative paragraph rhythm
+
+# POV sliding-window balance
+protagonist_id = "shen_qinghe"
+pov_window_size = 10
+non_protagonist_pov_min = 0.30
+non_protagonist_pov_max = 0.50
+
+# Context packing & circuit breaker
+prev_chapter_tail_chars = 900
+max_tokens_per_chapter = 200000
+strict_entity_check = true
+
+# Immune system lexical guards
+forbidden_words = [
+  "赋能",
+  "抓手",
+  "底层逻辑",
+  "闭环",
+  "降维打击",
+]
+whitelist_words = [
+  "盐引",
+  "水驿",
+  "海禁",
+  "火耗",
+]
+ai_cliche_patterns = [
+  "空气仿佛凝固",
+  "眸光一沉",
+  "嘴角微微上扬",
+  "眼神中闪过一丝",
+  "深深地吸了一口气",
+  "内心翻涌",
+]
+
+# Bound reference library IDs and active hot-reloaded Skills
+bound_references = []
+active_skills = ["webnovel-craft", "sepia-deai"]
+
+style_sample = """
+算盘珠子在沈清河指腹下咔嗒一响，停在七万四千两的位置上。
+窗外运河正起晚潮，湿咸的水汽顺着木格缝隙渗进账房，熏得桌角那盏油灯微微发暗。
+"""

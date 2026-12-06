@@ -1,0 +1,35 @@
+# Genre Craft Pack: High-Density Short Twist / 高密度反转短篇
+
+[genre]
+id = "short_twist"
+name = "高密度反转短篇"
+description = "面向 1–15 章（约 8,000–30,000 字）强钩子、高情绪落差与层层反转短篇的紧凑工艺。"
+
+[pacing]
+default_arc_chapters = 1
+target_words_min = 8000
+target_words_max = 18000
+in_scene_ratio = 0.85
+beats_count_min = 8
+beats_count_max = 12
+
+[strands]
+quest = 0.65          # 单一核心执念与主反转链条
+fire = 0.30           # 极致人物反差与情感刺痛/释放
+constellation = 0.05  # 仅保留直接服务反转的最小背景信息
+
+[hooks]
+preferred_types = [
+  "first_screen_shock",  # 首屏 300 字内直接抛入反常处境与核心利益冲突
+  "perspective_flip",    # 同一件物证在第二重真相下含义完全倒转
+  "ironic_echo",         # 前文轻描淡写的伏笔在结尾成为致命一击
+  "emotional_whiplash",  # 极度压抑后在三百字内完成精准反杀与释放
+]
+
+[craft_guidance]
+sensory_anchors = ["高辨识度核心道具", "强烈冷暖视觉对比", "反复回响的一句关键台词"]
+dialogue_style = "每句台词同时推进冲突或埋设信息差，一刀切入现场，直奔痛点。"
+world_law_focus = [
+  "每一次反转必须在前文留有真实可回溯的物理线索或台词伏笔",
+  "情绪曲线在 8–12 节内保持明显高低落差（-9 到 +9 区间起伏）",
+]

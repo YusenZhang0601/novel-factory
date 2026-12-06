@@ -1,0 +1,36 @@
+# Genre Craft Pack: Historical Intrigue / 历史权谋与制度推演
+
+[genre]
+id = "historical_intrigue"
+name = "历史权谋"
+description = "以财政、兵权、制度约束、信息时差与利益博弈为核心驱动的长篇叙事工艺。"
+
+[pacing]
+default_arc_chapters = 8
+target_words_min = 4000
+target_words_max = 6000
+in_scene_ratio = 0.72
+world_tick_interval_days = 7.0
+
+[strands]
+quest = 0.55          # 主线博弈、查案、改制、军政推进
+fire = 0.20           # 师友、家族、政敌间的人情与信任拉扯
+constellation = 0.25  # 时代制度、民生肌理、远方势力格局
+
+[hooks]
+preferred_types = [
+  "epistemic_gap",       # 信息差反转：读者先于角色或晚于角色看到关键凭据
+  "institutional_trap",  # 制度夹缝：看似合规的程序暗藏死局
+  "deadline_pressure",   # 倒计时压迫：粮饷/驿报/朝议期限迫近
+  "costly_concession",   # 代价交换：赢下眼下却埋下更大隐患
+  "silent_alignment",    # 暗中合流：意想不到的两方在章末达成默契
+]
+
+[craft_guidance]
+sensory_anchors = ["纸墨账册", "官服仪制", "气候驿道", "饮食银钱", "兵甲器物"]
+dialogue_style = "留三分余地，多用借事说事、反问试探与礼数落差传递真实立场。"
+world_law_focus = [
+  "严格遵守交通耗时与驿报信息光锥",
+  "财政与人力成本有出处、有去向",
+  "政敌与配角依自身利益在离屏持续行动",
+]

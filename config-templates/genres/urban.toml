@@ -1,0 +1,35 @@
+# Genre Craft Pack: Urban Realism / 都市现实与职场商战
+
+[genre]
+id = "urban"
+name = "都市现实"
+description = "以现代都市生活肌理、行业专业细节、人际张力与阶层抉择为驱动的长篇叙事工艺。"
+
+[pacing]
+default_arc_chapters = 7
+target_words_min = 3200
+target_words_max = 5000
+in_scene_ratio = 0.78
+world_tick_interval_days = 3.0
+
+[strands]
+quest = 0.50          # 职业突围、项目博弈、商业或悬疑主线
+fire = 0.35           # 伴侣、家庭、同僚间的关系演化与抉择
+constellation = 0.15  # 行业周期、城市生态与群像命运
+
+[hooks]
+preferred_types = [
+  "social_subtext",      # 饭局/会议中一句轻描淡写的话暴露真实站队
+  "evidence_arrival",    # 深夜消息、合同附页或账单明细打破现状
+  "choice_dilemma",      # 情感底线与现实利益同时逼到墙角
+  "unexpected_ally",     # 曾经的对手递来一份各取所需的筹码
+  "countdown_milestone", # 竞标、融资、官司或上线窗口进入最后倒计时
+]
+
+[craft_guidance]
+sensory_anchors = ["通勤光线", "咖啡与外卖气味", "手机通知震动", "会议室白板", "城市夜色"]
+dialogue_style = "贴近真实口语与行业语境，短句交锋带停顿、打断、回避与微信/当面的语气温差。"
+world_law_focus = [
+  "城市通勤、航班时差与法定程序耗时贴合现实",
+  "合同条款、资金流向与信息知情范围前后严密对账",
+]

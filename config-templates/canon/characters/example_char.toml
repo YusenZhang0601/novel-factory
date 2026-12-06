@@ -1,0 +1,47 @@
+# Example Character Gene Profile
+# Deserializes directly into `Character` in the Rust kernel.
+
+id = "shen_qinghe"
+name = "沈清河"
+aliases = ["沈主事", "清河", "沈大人"]
+birth_year = 1386
+role = "protagonist"
+faction_id = "imperial_court"
+initial_location = "cangming_capital"
+initial_title = "户部盐政清吏司主事"
+
+ghost = "十年前父因盐引失窃案蒙冤革职病逝于贬所"
+wound = "极度警惕口头承诺，只信可对账的实物与原始凭据"
+lie = "以为只要算出铁一般的数字与账目，就能凭法度压服权贵"
+want = "查清两淮十年亏空并替父平反"
+need = "学会在制度缝隙与人心博弈中结盟借势，而非孤身硬撞铁板"
+
+voice_fingerprint = "短句定账，长句收网；习惯先报实数或时间，再落结论；克制冷静的官吏文风，带算账人的犀利反问。"
+
+sample_lines = [
+  "大人说今年潮湿减产三成，可青礁港上月出关的盐船，吃水线比前年还深了两寸。",
+  "名分可以缓议，但北溟水师三千人的冬饷，腊月初五之前必须见银。",
+  "你把底册烧了没用，运河船帮的过闸水牌，可不在你盐运司库里。",
+]
+
+hard_constraints = [
+  "绝不伪造原始凭证或以无辜灶户性命作筹码",
+  "面对危机先核对数字、时辰与物理痕迹，再做表态",
+]
+
+[sliders]
+pragmatism = 58
+boldness = 62
+empathy = 45
+
+[[timeline]]
+year = 1402
+summary = "父因盐引失窃案下狱革职，沈清河携家眷流落淮安"
+
+[[timeline]]
+year = 1409
+summary = "中进士，自请入户部盐政清吏司研读十年旧档"
+
+[[timeline]]
+year = 1412
+summary = "奉旨南下核查两淮盐课，故事开篇"

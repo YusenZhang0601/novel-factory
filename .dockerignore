@@ -1,0 +1,28 @@
+# Novel Factory — Docker Build Context Exclusions
+# Keeps multi-stage builds fast, slim, and strictly free of local data/secrets.
+
+.git
+.gitignore
+.DS_Store
+
+# Build caches & local outputs (rebuilt cleanly inside Docker stages)
+backend/target
+frontend/node_modules
+frontend/dist
+
+# Runtime data, databases, logs, and secrets (NEVER enter container image)
+data/
+deploy/data/
+mac-publisher/staging/
+.env
+.env.*
+deploy/.env
+deploy/.env.*
+secrets.*
+*.db
+*.db-wal
+*.db-shm
+*.jsonl
+*.log
+__pycache__/
+*.pyc

@@ -1,0 +1,24 @@
+# Example Faction Canon Profile
+# Deserializes directly into `Faction` in the Rust kernel.
+
+id = "salt_commission"
+name = "两淮盐运使司"
+aliases = ["盐运司", "两淮盐司"]
+summary = "掌天下官盐引票发放、课税核销与灶户管束，无调动水师兵权，与旧商帮利益深度绑定。"
+headquarters = "huaian_salt_office"
+power_level = 78
+
+goals = [
+  "保住盐引专卖差价与旧商帮分润格局，将欠缴课税账目拖过今冬大考",
+  "阻止户部直接清丈盐场实产，避免账册底本落入都察院御史之手",
+  "在离屏阶段提前核销旧年灶户草账，以修缮海堤为名拖延北溟水师拨银",
+]
+
+allies = ["maritime_guild"]
+enemies = ["coastal_navy"]
+
+[resources]
+treasury_silver_taels = "420000"
+armed_retainers = "350"
+informant_network = "覆盖江淮十二盐场与运河码头"
+jurisdiction_bounds = "无调动水师兵权，查缉私盐须借地方巡检或水师协办"
