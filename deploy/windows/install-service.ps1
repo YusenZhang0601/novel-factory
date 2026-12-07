@@ -36,10 +36,14 @@ if (-not (Test-Path $startScript)) {
     throw "start-novel-factory.ps1 not found at $startScript"
 }
 
+$ownerAccount = (& whoami.exe).Trim()
+if ([string]::IsNullOrWhiteSpace($ownerAccount)) {
+    $ownerAccount = "${env:COMPUTERNAME}\${env:USERNAME}"
+}
+
 # Lock down `.env` ACL to current user + SYSTEM only (if present)
 $envFile = Join-Path $InstallDir ".env"
 if (Test-Path $envFile) {
-    $ownerAccount = "${env:USERDOMAIN}\${env:USERNAME}"
     & icacls.exe $envFile /inheritance:r /grant:r "${ownerAccount}:(F)" "SYSTEM:(F)" | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "icacls failed securing $envFile (exit $LASTEXITCODE)"
@@ -87,7 +91,7 @@ $action = New-ScheduledTaskAction `
 
 $triggers = @(
     (New-ScheduledTaskTrigger -AtStartup),
-    (New-ScheduledTaskTrigger -AtLogOn -User "${env:USERDOMAIN}\${env:USERNAME}")
+    (New-ScheduledTaskTrigger -AtLogOn -User $ownerAccount)
 )
 
 $settings = New-ScheduledTaskSettingsSet `
@@ -100,7 +104,7 @@ $settings = New-ScheduledTaskSettingsSet `
     -MultipleInstances IgnoreNew
 
 $principal = New-ScheduledTaskPrincipal `
-    -UserId "${env:USERDOMAIN}\${env:USERNAME}" `
+    -UserId $ownerAccount `
     -LogonType S4U `
     -RunLevel Highest
 
@@ -117,12 +121,12 @@ try {
     # Fallback when S4U/AtStartup requires elevated admin token: register interactive logon task
     Write-Warning "S4U/AtStartup registration unavailable ($($_.Exception.Message)); falling back to Interactive AtLogOn principal."
     $fallbackPrincipal = New-ScheduledTaskPrincipal `
-        -UserId "${env:USERDOMAIN}\${env:USERNAME}" `
+        -UserId $ownerAccount `
         -LogonType Interactive
     Register-ScheduledTask `
         -TaskName $TaskName `
         -Action $action `
-        -Trigger (New-ScheduledTaskTrigger -AtLogOn -User "${env:USERDOMAIN}\${env:USERNAME}") `
+        -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $ownerAccount) `
         -Settings $settings `
         -Principal $fallbackPrincipal `
         -Description "Novel Factory — Stateless Rust World-Simulation & Narrative Craft Engine" `

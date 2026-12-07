@@ -153,7 +153,7 @@ jobs:
           cp release-artifacts/novel-factory-windows-x86_64/novel-factory-windows-x86_64.zip release-files/
           cp release-artifacts/novel-factory-linux-x86_64/novel-factory-linux-x86_64.tar.gz release-files/
           cat release-artifacts/novel-factory-windows-x86_64/SHA256SUMS-windows.txt \
-              release-artifacts/novel-factory-linux-x86_64/SHA256SUMS-linux.txt > release-files/SHA256SUMS.txt
+              release-artifacts/novel-factory-linux-x86_64/SHA256SUMS-linux.txt | tr -d '\r' > release-files/SHA256SUMS.txt
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" release-files/* --repo "$GITHUB_REPOSITORY" --clobber
           else
