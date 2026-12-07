@@ -154,10 +154,11 @@ jobs:
           cp release-artifacts/novel-factory-linux-x86_64/novel-factory-linux-x86_64.tar.gz release-files/
           cat release-artifacts/novel-factory-windows-x86_64/SHA256SUMS-windows.txt \
               release-artifacts/novel-factory-linux-x86_64/SHA256SUMS-linux.txt > release-files/SHA256SUMS.txt
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-files/* --clobber
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-files/* --repo "$GITHUB_REPOSITORY" --clobber
           else
             gh release create "$TAG" release-files/* \
+              --repo "$GITHUB_REPOSITORY" \
               --title "Novel Factory $TAG" \
               --notes "Native single-binary builds (Windows x86_64 & Linux x86_64) with embedded React 19 workbench, hot-reloaded craft templates, and verified SHA256SUMS."
           fi
