@@ -307,7 +307,17 @@ async fn serve_spa(State(state): State<AppState>, uri: Uri) -> Response {
             .into_response();
     }
 
-    // Reject any path traversal components upfront
+    // Reject backslashes (Windows path separator traversal) and unsafe path components upfront
+    if raw_path.contains('\\') {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "code": "INVALID_PATH",
+                "message": "Backslash path separators are forbidden"
+            })),
+        )
+            .into_response();
+    }
     let rel_path = std::path::Path::new(raw_path);
     for comp in rel_path.components() {
         if matches!(

@@ -1,0 +1,163 @@
+name: CI & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-ci:
+    name: Build & Test (Ubuntu x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+
+      - name: Run Rust unit & integration tests
+        working-directory: backend
+        run: cargo test
+
+      - name: Build single-binary release (embed-frontend)
+        working-directory: backend
+        run: |
+          cargo build --release --features embed-frontend
+          strip target/release/novel-factory
+
+      - name: Package Linux archive
+        run: |
+          mkdir -p dist/novel-factory-linux
+          cp backend/target/release/novel-factory dist/novel-factory-linux/
+          cp -R config-templates dist/novel-factory-linux/
+          cp -R deploy dist/novel-factory-linux/
+          cp LICENSE README.md dist/novel-factory-linux/
+          tar -C dist -czf dist/novel-factory-linux-x86_64.tar.gz novel-factory-linux
+          (cd dist && sha256sum novel-factory-linux-x86_64.tar.gz > SHA256SUMS-linux.txt)
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: novel-factory-linux-x86_64
+          path: |
+            dist/novel-factory-linux-x86_64.tar.gz
+            dist/SHA256SUMS-linux.txt
+
+  windows-build:
+    name: Build & Test (Windows x86_64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+
+      - name: Run Rust unit & integration tests on Windows
+        working-directory: backend
+        run: cargo test
+
+      - name: Build single-binary Windows release (embed-frontend)
+        working-directory: backend
+        run: cargo build --release --features embed-frontend
+
+      - name: Package Windows ZIP bundle
+        shell: pwsh
+        run: |
+          $stage = "dist\novel-factory"
+          New-Item -ItemType Directory -Force -Path "$stage\deploy\windows" | Out-Null
+          Copy-Item "backend\target\release\novel-factory.exe" "$stage\novel-factory.exe"
+          Copy-Item -Recurse "config-templates" "$stage\config-templates"
+          Copy-Item -Recurse "deploy\windows\*" "$stage\deploy\windows\"
+          Copy-Item "deploy\.env.example" "$stage\.env.example"
+          Copy-Item "LICENSE" "$stage\LICENSE"
+          Copy-Item "README.md" "$stage\README.md"
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\novel-factory-windows-x86_64.zip" -Force
+          $hash = (Get-FileHash -Algorithm SHA256 "dist\novel-factory-windows-x86_64.zip").Hash.ToLowerInvariant()
+          "$hash  novel-factory-windows-x86_64.zip" | Set-Content -Encoding utf8NoBOM "dist\SHA256SUMS-windows.txt"
+          Write-Host "Windows bundle SHA-256: $hash"
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: novel-factory-windows-x86_64
+          path: |
+            dist/novel-factory-windows-x86_64.zip
+            dist/SHA256SUMS-windows.txt
+
+  release:
+    name: Publish GitHub Release
+    needs: [linux-ci, windows-build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Assemble SHA256SUMS and publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p release-files
+          cp release-artifacts/novel-factory-windows-x86_64/novel-factory-windows-x86_64.zip release-files/
+          cp release-artifacts/novel-factory-linux-x86_64/novel-factory-linux-x86_64.tar.gz release-files/
+          cat release-artifacts/novel-factory-windows-x86_64/SHA256SUMS-windows.txt \
+              release-artifacts/novel-factory-linux-x86_64/SHA256SUMS-linux.txt > release-files/SHA256SUMS.txt
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-files/* --clobber
+          else
+            gh release create "$TAG" release-files/* \
+              --title "Novel Factory $TAG" \
+              --notes "Native single-binary builds (Windows x86_64 & Linux x86_64) with embedded React 19 workbench, hot-reloaded craft templates, and verified SHA256SUMS."
+          fi

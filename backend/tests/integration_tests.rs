@@ -982,6 +982,31 @@ async fn test_red_team_veto_regressions_1_to_5() {
         .unwrap();
     assert_eq!(traversal_res.status(), StatusCode::BAD_REQUEST);
 
+    let backslash_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/..%5Csecret.txt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        backslash_res.status() == StatusCode::BAD_REQUEST
+            || !String::from_utf8_lossy(
+                &backslash_res.into_body().collect().await.unwrap().to_bytes()
+            )
+            .contains("TOP_SECRET"),
+        "Encoded backslash traversal must never leak files outside frontend_dir"
+    );
+
+    // Cross-platform atomic_write_sync overwrite test (exercises Windows existing-target replace path)
+    let overwrite_target = tmp.path().join("overwrite_probe.txt");
+    atomic_write_sync(&overwrite_target, b"version-1").unwrap();
+    atomic_write_sync(&overwrite_target, b"version-2").unwrap();
+    assert_eq!(std::fs::read_to_string(&overwrite_target).unwrap(), "version-2");
+
     // VETO #2: Flashback future-secret leak & pre-occurrence learning & remote direct_witness MUST BLOCK
     let cfg = BookConfig::default_for("b1", "Test", BookKind::LongForm, "historical_intrigue");
     let canon = sample_canon();

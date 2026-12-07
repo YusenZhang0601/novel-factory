@@ -34,7 +34,63 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Atomic durable file write: write to temp sibling -> flush -> sync_all -> rename.
+/// Cross-platform durable file replacement.
+/// - Unix: atomic POSIX `rename(2)` over existing destination.
+/// - Windows: retries transient sharing/AV-scanner locks (`ERROR_SHARING_VIOLATION` / `ERROR_ACCESS_DENIED`)
+///   and handles existing-destination replacement cleanly without losing the source file.
+pub fn replace_file_atomic_sync(tmp_path: &Path, dest_path: &Path) -> AppResult<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp_path, dest_path).map_err(|e| {
+            let _ = std::fs::remove_file(tmp_path);
+            AppError::Internal(format!(
+                "Failed to atomically replace {} with {}: {e}",
+                dest_path.display(),
+                tmp_path.display()
+            ))
+        })?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        let mut last_err: Option<std::io::Error> = None;
+        for attempt in 0..8u64 {
+            match std::fs::rename(tmp_path, dest_path) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let kind = e.kind();
+                    let raw_os = e.raw_os_error();
+                    let is_transient = matches!(
+                        kind,
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::AlreadyExists
+                            | std::io::ErrorKind::WouldBlock
+                    ) || matches!(raw_os, Some(5) | Some(32) | Some(183));
+                    last_err = Some(e);
+                    if !is_transient {
+                        break;
+                    }
+                    // On ERROR_ALREADY_EXISTS (183) where rename did not overwrite, remove target before retry
+                    if raw_os == Some(183) || kind == std::io::ErrorKind::AlreadyExists {
+                        let _ = std::fs::remove_file(dest_path);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+                }
+            }
+        }
+        let _ = std::fs::remove_file(tmp_path);
+        Err(AppError::Internal(format!(
+            "Failed to replace {} on Windows: {}",
+            dest_path.display(),
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown error".to_string())
+        )))
+    }
+}
+
+/// Atomic durable file write: write to temp sibling -> flush -> sync_all -> replace_file_atomic_sync.
 pub fn atomic_write_sync(path: &Path, data: &[u8]) -> AppResult<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -57,8 +113,7 @@ pub fn atomic_write_sync(path: &Path, data: &[u8]) -> AppResult<()> {
         f.sync_all()?;
     }
 
-    std::fs::rename(&tmp_path, path)?;
-    Ok(())
+    replace_file_atomic_sync(&tmp_path, path)
 }
 
 /// Async wrapper around `atomic_write_sync` using `spawn_blocking` so Tokio workers never stall on `fsync`.

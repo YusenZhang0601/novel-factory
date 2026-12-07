@@ -13,21 +13,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+
     let data_dir = std::env::var("NOVEL_FACTORY_DATA_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("./data"));
+        .unwrap_or_else(|_| {
+            if let Some(ref ed) = exe_dir {
+                if ed.join("config-templates").exists() {
+                    return ed.join("data");
+                }
+            }
+            PathBuf::from("./data")
+        });
 
     let templates_dir = std::env::var("NOVEL_FACTORY_TEMPLATES_DIR")
         .or_else(|_| std::env::var("NOVEL_FACTORY_CONFIG_SEED_DIR"))
         .map(PathBuf::from)
         .ok()
         .or_else(|| {
-            let candidates = [
+            let mut candidates = vec![
                 PathBuf::from("/opt/novel-factory/config-templates"),
                 PathBuf::from("/app/config-templates"),
                 PathBuf::from("../config-templates"),
                 PathBuf::from("./config-templates"),
             ];
+            if let Some(ref ed) = exe_dir {
+                candidates.insert(0, ed.join("config-templates"));
+            }
             candidates.into_iter().find(|p| p.exists())
         });
 

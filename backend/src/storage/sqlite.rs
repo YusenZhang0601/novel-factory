@@ -1,4 +1,4 @@
-use crate::error::{AppError, AppResult};
+use crate::error::AppResult;
 use crate::models::book::{ChapterMeta, ChapterStatus};
 use crate::models::event::{EventType, WorldEvent};
 use crate::models::review::UsageMetrics;
@@ -682,16 +682,17 @@ pub fn rebuild_index_sync(book_id: &str, book_dir: &Path) -> AppResult<RebuildSt
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
     drop(conn);
 
-    // Remove stale WAL/SHM siblings of the final DB before atomic rename
+    // Remove stale WAL/SHM siblings of the final DB before durable swap
     let _ = std::fs::remove_file(derived_dir.join("state.db-wal"));
     let _ = std::fs::remove_file(derived_dir.join("state.db-shm"));
-    let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
-    let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
+    let mut tmp_wal = tmp_db.as_os_str().to_os_string();
+    tmp_wal.push("-wal");
+    let mut tmp_shm = tmp_db.as_os_str().to_os_string();
+    tmp_shm.push("-shm");
+    let _ = std::fs::remove_file(&tmp_wal);
+    let _ = std::fs::remove_file(&tmp_shm);
 
-    std::fs::rename(&tmp_db, &final_db).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_db);
-        AppError::Internal(format!("Failed to swap rebuilt state.db: {e}"))
-    })?;
+    crate::storage::replace_file_atomic_sync(&tmp_db, &final_db)?;
 
     // Compute deterministic hash of canonical projection tables (chapters + events)
     let verify_conn = open_db_sync(&final_db)?;

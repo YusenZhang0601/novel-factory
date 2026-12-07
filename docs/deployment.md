@@ -45,7 +45,11 @@ All creative assets live as human-readable plain files under `/data`:
 curl -X POST http://127.0.0.1:8080/api/v1/books/<book_id>/rebuild-index
 ```
 
-## 5. Decoupled Local Publishing (`mac-publisher`)
+## 5. Native Windows Single-Binary Deployment (No Docker Required)
+
+For Windows workstations (e.g. a home PC on your LAN), download `novel-factory-windows-x86_64.zip` from GitHub Releases (built natively via GitHub Actions `windows-latest`), extract to `C:\novel-factory\`, configure `.env`, and run `deploy\windows\install-service.ps1`. It registers a persistent Scheduled Task with `ExecutionTimeLimit = PT0S` (preventing Windows' 72-hour task kill), configures a Private/LAN Firewall rule for TCP `8080`, and locks `.env` permissions via `icacls`. See [`deploy/windows/README.md`](../deploy/windows/README.md) for full steps.
+
+## 6. Decoupled Local Publishing (`mac-publisher`)
 
 Keep platform login sessions off your server. On your local workstation, use `mac-publisher/nf_pub.py`:
 1. `pull` finalized chapters with SHA-256 verification.
