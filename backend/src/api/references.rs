@@ -192,6 +192,7 @@ pub async fn analyze_reference_sse(
             dynamic_user_prompt: user,
             logical_session_id: format!("nf-ref-{ref_id}"),
             temperature_override: Some(0.3),
+            reasoning_effort_override: None,
             max_tokens_override: None,
             chapter_tokens_so_far: 0,
             book_max_tokens_per_chapter: 500_000,

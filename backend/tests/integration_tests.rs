@@ -1472,9 +1472,10 @@ fn test_all_config_template_prompt_parsers_and_strip_tail() {
             }
         ]
     }"#;
-    let opts = parse_branch_options(branch_json, 12);
+    let opts = parse_branch_options(branch_json, 12, 537.65);
     assert_eq!(opts.len(), 1);
     assert_eq!(opts[0].tension_score, 9);
+    assert!((opts[0].blueprint_draft.world_time - 537.65).abs() < 1e-6);
 
     // 8. short_story.md object `blurb_pack` + hunks
     let short_json = r#"{
@@ -1571,6 +1572,7 @@ async fn test_temperature_omission_and_http_400_auto_retry() {
         model: "claude-haiku-5-5".to_string(),
         temperature: Some(0.3),
         omit_temperature: true,
+        reasoning_effort: None,
         max_tokens: Some(1024),
         max_chapter_tokens_budget: None,
     };
@@ -1583,7 +1585,7 @@ async fn test_temperature_omission_and_http_400_auto_retry() {
         LlmProtocol::Gemini,
     ] {
         prov.protocol = proto;
-        let (_, body) = build_request_payload(&prov, "m", "sys", "usr", None, 1024, false);
+        let (_, body) = build_request_payload(&prov, "m", "sys", "usr", None, None, 1024, false);
         assert!(body.get("temperature").is_none());
         if let Some(gc) = body.get("generationConfig") {
             assert!(gc.get("temperature").is_none());
@@ -1658,6 +1660,7 @@ async fn test_temperature_omission_and_http_400_auto_retry() {
             model: "gpt-6-luna".to_string(),
             temperature: Some(0.35),
             omit_temperature: false,
+            reasoning_effort: None,
             max_tokens: Some(1024),
             max_chapter_tokens_budget: None,
         },
@@ -1674,6 +1677,7 @@ async fn test_temperature_omission_and_http_400_auto_retry() {
             dynamic_user_prompt: "usr".to_string(),
             logical_session_id: "nf-test-ch001".to_string(),
             temperature_override: Some(0.35),
+            reasoning_effort_override: None,
             max_tokens_override: Some(512),
             chapter_tokens_so_far: 0,
             book_max_tokens_per_chapter: 100_000,
@@ -1722,6 +1726,11 @@ async fn test_temperature_omission_and_http_400_auto_retry() {
             route.model, "deepseek-v4.1-flash",
             "Default role '{role_name}' must use model deepseek-v4.1-flash"
         );
+        assert_eq!(
+            route.reasoning_effort.as_deref(),
+            Some("none"),
+            "Default role '{role_name}' must set reasoning_effort='none'"
+        );
     }
 }
 
@@ -1731,7 +1740,7 @@ async fn test_quick_finalize_success_blocking_and_frozen_guard() {
     let state = AppState::init(tmp.path().to_path_buf(), None, None, None).unwrap();
     let app = build_router(state);
 
-    // 1. Verify health version is 0.2.0 and OpenAPI registers quick-finalize
+    // 1. Verify health version is 0.2.1 and OpenAPI registers quick-finalize + 7 workspace task routes
     let h_res = app
         .clone()
         .oneshot(Request::builder().uri("/api/v1/health").body(Body::empty()).unwrap())
@@ -1740,7 +1749,7 @@ async fn test_quick_finalize_success_blocking_and_frozen_guard() {
     assert_eq!(h_res.status(), StatusCode::OK);
     let h_json: serde_json::Value =
         serde_json::from_slice(&h_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(h_json["version"], "0.2.0");
+    assert_eq!(h_json["version"], "0.2.1");
 
     let oa_res = app
         .clone()
@@ -1750,6 +1759,13 @@ async fn test_quick_finalize_success_blocking_and_frozen_guard() {
     let oa_json: serde_json::Value =
         serde_json::from_slice(&oa_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert!(oa_json["paths"]["/api/v1/books/{id}/chapters/{n}/quick-finalize"].is_object());
+    assert!(oa_json["paths"]["/api/v1/books/{id}/chapters/{n}/workspace-state"].is_object());
+    assert!(oa_json["paths"]["/api/v1/books/{id}/chapters/{n}/tasks/forecast"].is_object());
+    assert!(oa_json["paths"]["/api/v1/books/{id}/chapters/{n}/tasks/draft"].is_object());
+    assert!(oa_json["paths"]["/api/v1/books/{id}/chapters/{n}/tasks/polish"].is_object());
+    assert!(oa_json["paths"]["/api/v1/books/{id}/chapters/{n}/tasks/finalize"].is_object());
+    assert!(oa_json["paths"]["/api/v1/books/{id}/chapters/{n}/tasks/{kind}/cancel"].is_object());
+    assert!(oa_json["paths"]["/api/v1/books/{id}/chapters/{n}/tasks/{kind}/dismiss"].is_object());
 
     // 2. Import book with ch1 published_frozen and ch2 draft
     let imp_req = serde_json::json!({
@@ -1942,4 +1958,405 @@ async fn test_quick_finalize_success_blocking_and_frozen_guard() {
         "Expected monotonic world_time 537.65 for ch4, got {}",
         ch4_meta.world_time
     );
+}
+
+#[tokio::test]
+async fn test_v021_reasoning_effort_branch_cleanup_and_task_manager() {
+    use axum::{routing::post, Json, Router};
+    use novel_factory::config::{
+        models_yaml::{ModelsConfig, RoleRoute},
+        ConfigStore,
+    };
+    use novel_factory::llm::{
+        build_request_payload, is_reasoning_effort_unsupported_400, LlmRequest, LlmRouter,
+    };
+    use novel_factory::models::plan::{BranchOption, BranchSet};
+    use novel_factory::pipeline::tasks::{
+        ChapterTaskManager, TaskBeginResult, TASK_KIND_DRAFT, TASK_KIND_FINALIZE,
+        TASK_KIND_FORECAST, TASK_KIND_POLISH,
+    };
+    use novel_factory::pipeline::workflows::{parse_branch_options, run_branch_forecast};
+    use novel_factory::storage::book_fs::load_latest_valid_branches_sync;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    // 1. reasoning_effort payload serialization for OpenaiChat & OpenaiResponses + HTTP 400 detector
+    let mut prov = ProviderConfig {
+        protocol: LlmProtocol::OpenaiChat,
+        base_url: "https://example.invalid/v1".to_string(),
+        models_url: None,
+        api_key_env: String::new(),
+        user_agent: None,
+        session_header: None,
+        reasoning_field: Some("reasoning_content".to_string()),
+        headers: HashMap::new(),
+        omit_temperature: false,
+        timeout_secs: 30,
+        max_retries: 1,
+        pricing_per_1m: HashMap::new(),
+        input_cost_per_1m: 0.0,
+        cached_input_cost_per_1m: 0.0,
+        output_cost_per_1m: 0.0,
+    };
+    let (_, chat_body) =
+        build_request_payload(&prov, "deepseek-v4.1-flash", "sys", "usr", Some(0.6), Some("none"), 1024, false);
+    assert_eq!(chat_body["reasoning_effort"], "none");
+
+    prov.protocol = LlmProtocol::OpenaiResponses;
+    let (_, resp_none) =
+        build_request_payload(&prov, "gpt-6-luna", "sys", "usr", None, Some("none"), 1024, false);
+    assert!(resp_none.get("reasoning").is_none());
+    let (_, resp_low) =
+        build_request_payload(&prov, "gpt-6-luna", "sys", "usr", None, Some("low"), 1024, false);
+    assert_eq!(resp_low["reasoning"]["effort"], "low");
+
+    assert!(is_reasoning_effort_unsupported_400(
+        400,
+        r#"{"error":{"message":"Unknown parameter: 'reasoning_effort'."}}"#
+    ));
+    assert!(!is_reasoning_effort_unsupported_400(
+        400,
+        r#"{"error":{"message":"invalid model"}}"#
+    ));
+
+    // 2. Live mock server: rejects reasoning_effort (HTTP 400), succeeds HTTP 200 on auto-retry without it!
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = calls.clone();
+    let mock_app = Router::new().route(
+        "/chat/completions",
+        post(move |Json(payload): Json<serde_json::Value>| {
+            let c = calls_srv.clone();
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                if payload.get("reasoning_effort").is_some() {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": { "message": "Unsupported parameter: 'reasoning_effort' is not supported" }
+                        })),
+                    )
+                } else if payload["messages"][1]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("EMPTY_TEST")
+                {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "choices": [{ "message": { "content": "", "reasoning_content": "burned thinking" } }],
+                            "usage": { "prompt_tokens": 100, "completion_tokens": 500 }
+                        })),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "choices": [{ "message": { "content": "OK without reasoning_effort" } }],
+                            "usage": { "prompt_tokens": 100, "completion_tokens": 20 }
+                        })),
+                    )
+                }
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let store = ConfigStore::load_and_watch(tmp.path(), None).unwrap();
+    let mut mcfg = ModelsConfig::default();
+    mcfg.providers.insert(
+        "mock_chat".to_string(),
+        ProviderConfig {
+            protocol: LlmProtocol::OpenaiChat,
+            base_url: format!("http://{addr}"),
+            models_url: None,
+            api_key_env: String::new(),
+            user_agent: None,
+            session_header: None,
+            reasoning_field: Some("reasoning_content".to_string()),
+            headers: HashMap::new(),
+            omit_temperature: false,
+            timeout_secs: 10,
+            max_retries: 1,
+            pricing_per_1m: HashMap::new(),
+            input_cost_per_1m: 0.15,
+            cached_input_cost_per_1m: 0.003,
+            output_cost_per_1m: 0.60,
+        },
+    );
+    mcfg.roles.insert(
+        "planner".to_string(),
+        RoleRoute {
+            provider: "mock_chat".to_string(),
+            model: "deepseek-v4.1-flash".to_string(),
+            temperature: Some(0.6),
+            omit_temperature: false,
+            reasoning_effort: Some("none".to_string()),
+            max_tokens: Some(1024),
+            max_chapter_tokens_budget: None,
+        },
+    );
+    store
+        .update_models_yaml(&serde_yaml::to_string(&mcfg).unwrap())
+        .unwrap();
+
+    let router = LlmRouter::new(store.clone());
+    let ok_resp = router
+        .complete(LlmRequest {
+            role: "planner".to_string(),
+            immutable_system_prefix: "sys".to_string(),
+            dynamic_user_prompt: "usr".to_string(),
+            logical_session_id: "nf-test-ch001".to_string(),
+            temperature_override: None,
+            reasoning_effort_override: Some("none".to_string()),
+            max_tokens_override: None,
+            chapter_tokens_so_far: 0,
+            book_max_tokens_per_chapter: 100_000,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.content, "OK without reasoning_effort");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // 3. parse_branch_options without blueprint_draft synthesizes opening_hook/closing_hook + monotonic world_time
+    let slim_json = r#"{
+        "options": [
+            {
+                "id": "opt_1",
+                "title": "当堂掀账，逼宫盐运司",
+                "summary": "沈清河不留余地，当众拆开封条核对私账。",
+                "character_cost": "彻底与两淮官场决裂",
+                "tension_score": 9,
+                "foreshadow_impact": "提前引爆东库失火线",
+                "opening_hook": "封条刚揭开一角，账页竟是湿的。",
+                "closing_hook": "后院突然传出一声铜锣响。"
+            }
+        ]
+    }"#;
+    let parsed_opts = parse_branch_options(slim_json, 105, 537.65);
+    assert_eq!(parsed_opts.len(), 1);
+    assert_eq!(
+        parsed_opts[0].opening_hook.as_deref(),
+        Some("封条刚揭开一角，账页竟是湿的。")
+    );
+    assert_eq!(
+        parsed_opts[0].blueprint_draft.closing_hook,
+        "后院突然传出一声铜锣响。"
+    );
+    assert!(
+        (parsed_opts[0].blueprint_draft.world_time - 537.65).abs() < 1e-6,
+        "Synthesized blueprint must use monotonic inferred world_time, not chapter_index"
+    );
+
+    // 4. Empty content from LLM returns clean error (NO fake "Direct Escalation" fallback!)
+    create_book_sync(
+        tmp.path(),
+        "br_test",
+        "Branch Test",
+        BookKind::LongForm,
+        "historical_intrigue",
+        None,
+        None,
+    )
+    .unwrap();
+    let empty_err = run_branch_forecast(
+        tmp.path(),
+        &store,
+        &router,
+        "br_test",
+        105,
+        3,
+        Some("EMPTY_TEST"),
+    )
+    .await;
+    assert!(
+        empty_err.is_err(),
+        "Empty LLM content MUST return error, never fake Direct Escalation"
+    );
+    srv_handle.abort();
+
+    // 5. load_latest_valid_branches_sync skips corrupted legacy empty-summary BranchSet and returns newest valid set
+    let bdir = book_dir(tmp.path(), "br_test").unwrap();
+    let corrupt_bs = BranchSet {
+        id: "br_e543a11a".to_string(),
+        chapter_index: 105,
+        base_event_count: 0,
+        stale: false,
+        selected_option_id: None,
+        created_at: "2026-12-09T02:00:00Z".to_string(), // newer timestamp, but corrupt!
+        options: vec![BranchOption {
+            id: "opt_1".to_string(),
+            title: "Direct Escalation".to_string(),
+            summary: String::new(),
+            character_cost: String::new(),
+            tension_score: 7,
+            foreshadow_impact: String::new(),
+            opening_hook: None,
+            closing_hook: None,
+            blueprint_draft: SceneBlueprint::empty(105),
+        }],
+    };
+    let valid_bs = BranchSet {
+        id: "br_valid01".to_string(),
+        chapter_index: 105,
+        base_event_count: 0,
+        stale: false,
+        selected_option_id: None,
+        created_at: "2026-12-09T01:00:00Z".to_string(),
+        options: parsed_opts.clone(),
+    };
+    atomic_write_sync(
+        &bdir.join("plans/branches/br_e543a11a.json"),
+        &serde_json::to_vec_pretty(&corrupt_bs).unwrap(),
+    )
+    .unwrap();
+    atomic_write_sync(
+        &bdir.join("plans/branches/br_valid01.json"),
+        &serde_json::to_vec_pretty(&valid_bs).unwrap(),
+    )
+    .unwrap();
+
+    let latest = load_latest_valid_branches_sync(&bdir, 105).unwrap().unwrap();
+    assert_eq!(latest.id, "br_valid01");
+    assert!(!latest.stale);
+
+    // Append an event -> valid branch set is now marked stale
+    append_events_sync(
+        &bdir.join("events.jsonl"),
+        &[WorldEvent::new(
+            EventType::TimelineAnchor,
+            104,
+            536.65,
+            "Anchor",
+            serde_json::json!({}),
+        )],
+    )
+    .unwrap();
+    let latest_stale = load_latest_valid_branches_sync(&bdir, 105).unwrap().unwrap();
+    assert!(latest_stale.stale);
+
+    // 6. ChapterTaskManager dedup, mutual exclusion, cancel, and dismiss
+    let mgr = ChapterTaskManager::new();
+    let t1 = match mgr
+        .try_begin("br_test", 105, TASK_KIND_DRAFT, "起草中…")
+        .await
+        .unwrap()
+    {
+        TaskBeginResult::Started { state, .. } => state,
+        _ => panic!("expected Started"),
+    };
+    // Deduplication returns same running task_id
+    match mgr
+        .try_begin("br_test", 105, TASK_KIND_DRAFT, "重复请求")
+        .await
+        .unwrap()
+    {
+        TaskBeginResult::AlreadyRunning(dup) => assert_eq!(dup.task_id, t1.task_id),
+        _ => panic!("expected AlreadyRunning dedup"),
+    }
+    // Mutual exclusion blocks finalize & polish while draft is running
+    assert!(mgr
+        .try_begin("br_test", 105, TASK_KIND_FINALIZE, "定稿")
+        .await
+        .is_err());
+    assert!(mgr
+        .try_begin("br_test", 105, TASK_KIND_POLISH, "精修")
+        .await
+        .is_err());
+    // Forecast is independent and allowed concurrently
+    assert!(mgr
+        .try_begin("br_test", 105, TASK_KIND_FORECAST, "推演")
+        .await
+        .is_ok());
+    // Cannot dismiss a running task
+    assert!(!mgr.dismiss("br_test", 105, TASK_KIND_DRAFT).await.unwrap());
+    // Cancelling `draft` keeps status="running" (holding mutual exclusion!) until worker calls complete_draft after atomic disk save
+    let pausing = mgr.cancel("br_test", 105, TASK_KIND_DRAFT).await.unwrap();
+    assert_eq!(pausing.status, "running");
+    assert!(mgr
+        .try_begin("br_test", 105, TASK_KIND_FINALIZE, "定稿")
+        .await
+        .is_err());
+    mgr.complete_draft("br_test", 105, &t1.task_id, "已写半章。".to_string(), 5, true)
+        .await;
+    assert!(mgr.dismiss("br_test", 105, TASK_KIND_DRAFT).await.unwrap());
+    assert!(mgr
+        .try_begin("br_test", 105, TASK_KIND_FINALIZE, "定稿")
+        .await
+        .is_ok());
+    // Cancelling non-draft (`forecast`) transitions immediately to cancelled
+    let fc_cancel = mgr.cancel("br_test", 105, TASK_KIND_FORECAST).await.unwrap();
+    assert_eq!(fc_cancel.status, "cancelled");
+    assert!(mgr.dismiss("br_test", 105, TASK_KIND_FORECAST).await.unwrap());
+
+    // 7. HTTP workspace-state & task preflight safety guards + cancelled finalize zero-commit proof
+    let state = AppState::init(tmp.path().to_path_buf(), None, None, None).unwrap();
+
+    // Counter-proof: cancelled execute_quick_finalize MUST NOT commit events or change chapter status!
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(true);
+    let _ = cancel_tx;
+    let events_before_cancel = read_events_sync(&bdir.join("events.jsonl")).unwrap().len();
+    let cancel_fin = novel_factory::api::studio::execute_quick_finalize(
+        &state,
+        "br_test".to_string(),
+        106,
+        novel_factory::api::studio::QuickFinalizeRequest {
+            content: Some("# 第106章\n取消测试正文。\n".to_string()),
+            title: Some("取消测试".to_string()),
+            ack_advisory: true,
+        },
+        Some(cancel_rx),
+    )
+    .await;
+    assert!(cancel_fin.is_err(), "Pre-cancelled finalize MUST abort without committing");
+    assert_eq!(
+        read_events_sync(&bdir.join("events.jsonl")).unwrap().len(),
+        events_before_cancel,
+        "Cancelled finalize MUST NOT append events to events.jsonl"
+    );
+    let ch106_after = list_chapters_sync(&open_db_sync(&db_path_for(&bdir)).unwrap())
+        .unwrap()
+        .into_iter()
+        .find(|c| c.chapter_index == 106)
+        .unwrap();
+    assert_eq!(ch106_after.status, ChapterStatus::Draft);
+
+    let app = build_router(state);
+
+    let ws_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/books/br_test/chapters/105/workspace-state")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_res.status(), StatusCode::OK);
+    let ws_json: serde_json::Value =
+        serde_json::from_slice(&ws_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ws_json["latest_branches"]["id"], "br_valid01");
+
+    // Empty content on /tasks/finalize MUST return 400 Bad Request before spawning!
+    let empty_fin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/books/br_test/chapters/105/tasks/finalize")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"content":"   "}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_fin.status(), StatusCode::BAD_REQUEST);
 }

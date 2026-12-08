@@ -198,12 +198,14 @@ providers:
 # Default Policy: ALL 7 roles default to `opencode_go` / `deepseek-v4.1-flash`
 # for maximum Prefix-Cache reuse, 1M context, and predictable Go quota usage.
 # Optional providers above can be swapped in per role at any time without rebuild.
-# High `max_tokens` (8192-12000) gives reasoning models headroom for thinking + JSON.
+# `reasoning_effort: "none"` prevents unbounded thinking burn on fast models;
+# set `"low"`, `"medium"`, or `"high"` per role via hot-reload when deep reasoning is desired.
 roles:
   planner:
     provider: opencode_go
     model: "deepseek-v4.1-flash"
     temperature: 0.65
+    reasoning_effort: "none"
     max_tokens: 10240
     max_chapter_tokens_budget: 120000
 
@@ -211,6 +213,7 @@ roles:
     provider: opencode_go
     model: "deepseek-v4.1-flash"
     temperature: 0.85
+    reasoning_effort: "none"
     max_tokens: 12000
     max_chapter_tokens_budget: 200000
 
@@ -218,6 +221,7 @@ roles:
     provider: opencode_go
     model: "deepseek-v4.1-flash"
     temperature: 0.30
+    reasoning_effort: "none"
     max_tokens: 10240
     max_chapter_tokens_budget: 120000
 
@@ -225,6 +229,7 @@ roles:
     provider: opencode_go
     model: "deepseek-v4.1-flash"
     temperature: 0.45
+    reasoning_effort: "none"
     max_tokens: 12000
     max_chapter_tokens_budget: 140000
 
@@ -232,6 +237,7 @@ roles:
     provider: opencode_go
     model: "deepseek-v4.1-flash"
     temperature: 0.10
+    reasoning_effort: "none"
     max_tokens: 8192
     max_chapter_tokens_budget: 80000
 
@@ -239,6 +245,7 @@ roles:
     provider: opencode_go
     model: "deepseek-v4.1-flash"
     temperature: 0.25
+    reasoning_effort: "none"
     max_tokens: 10240
     max_chapter_tokens_budget: 160000
 
@@ -246,5 +253,6 @@ roles:
     provider: opencode_go
     model: "deepseek-v4.1-flash"
     temperature: 0.50
+    reasoning_effort: "none"
     max_tokens: 8192
     max_chapter_tokens_budget: 100000

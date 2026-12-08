@@ -138,6 +138,10 @@ pub struct BranchOption {
     pub tension_score: i32,
     #[serde(default)]
     pub foreshadow_impact: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_hook: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closing_hook: Option<String>,
     pub blueprint_draft: SceneBlueprint,
 }
 

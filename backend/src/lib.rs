@@ -11,6 +11,7 @@ use crate::config::ConfigStore;
 use crate::error::AppResult;
 use crate::llm::LlmRouter;
 use crate::pipeline::cruise::CruiseManager;
+use crate::pipeline::tasks::ChapterTaskManager;
 use crate::storage::BookLocks;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -24,6 +25,7 @@ pub struct AppState {
     pub llm: LlmRouter,
     pub locks: BookLocks,
     pub cruise: CruiseManager,
+    pub tasks: ChapterTaskManager,
     pub started_at: Instant,
 }
 
@@ -46,6 +48,7 @@ impl AppState {
             llm,
             locks: BookLocks::new(),
             cruise: CruiseManager::new(),
+            tasks: ChapterTaskManager::new(),
             started_at: Instant::now(),
         })
     }

@@ -98,6 +98,9 @@ pub struct RoleRoute {
     /// If true, omit `temperature` parameter even if workflow specifies a default temperature_override
     #[serde(default)]
     pub omit_temperature: bool,
+    /// Optional reasoning effort control (e.g. "none", "low", "medium", "high")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
     #[serde(
@@ -166,6 +169,7 @@ impl ModelsConfig {
                     model: "deepseek-v4.1-flash".to_string(),
                     temperature: Some(temp),
                     omit_temperature: false,
+                    reasoning_effort: Some("none".to_string()),
                     max_tokens: Some(max_tok),
                     max_chapter_tokens_budget: Some(150_000),
                 },

@@ -313,6 +313,7 @@ impl CruiseManager {
                         dynamic_user_prompt: suffix,
                         logical_session_id: chapter_session_id(&book_id, ch),
                         temperature_override: None,
+                        reasoning_effort_override: None,
                         max_tokens_override: None,
                         chapter_tokens_so_far: used,
                         book_max_tokens_per_chapter: budget,

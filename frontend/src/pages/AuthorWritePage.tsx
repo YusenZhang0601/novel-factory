@@ -20,13 +20,17 @@ import {
   Settings2,
   Play,
   MessageSquare,
+  Loader2,
+  RefreshCw,
 } from 'lucide-react';
 import { api } from '@/api/client';
-import { streamSsePost } from '@/api/sse';
 import type {
   BranchSet,
   ChapterDetail,
   ChapterMeta,
+  ChapterTaskKind,
+  ChapterTaskState,
+  ChapterWorkspaceState,
   CruiseState,
   DiagnosticIssue,
   DiffHunk,
@@ -40,10 +44,48 @@ import { humanizeDiagnostic } from '@/utils/authorCopy';
 
 type Decision = 'pending' | 'accepted' | 'rejected';
 
+function directorPromptKey(bookId: string, chapterNum: number): string {
+  return `nf_director_prompt:${bookId}:ch${chapterNum}`;
+}
+
+function readStoredDirectorPrompt(bookId: string, chapterNum: number): string {
+  try {
+    return window.localStorage.getItem(directorPromptKey(bookId, chapterNum)) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function writeStoredDirectorPrompt(bookId: string, chapterNum: number, val: string): void {
+  try {
+    const key = directorPromptKey(bookId, chapterNum);
+    if (val) {
+      window.localStorage.setItem(key, val);
+    } else {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // ignore storage quota failures
+  }
+}
+
+function taskKindLabel(kind: ChapterTaskKind): string {
+  switch (kind) {
+    case 'forecast':
+      return '剧情走向构思';
+    case 'draft':
+      return '章节起草';
+    case 'polish':
+      return '精修润色';
+    case 'finalize':
+      return '定稿入库';
+  }
+}
+
 /**
  * Surface 1 — 『作家极简模式』写作与阅读台 (`/books/:id/write` & `/books/:id/write/:n`)
- * 温润纸感双栏布局：左侧可折叠目录 + 中央宽阔阅读/写作柱 (`max-w-[740px]`, 18px, 1.9 行距)。
- * 严禁展示任何内部代码、solver 标识、world_time、Token/Cache 或原始 JSON。
+ * v0.2.1：全面接入服务端持久化章节任务与跨页/刷新零丢失状态恢复。
+ * 切换至「备忘」「书架」或刷新页面绝不中断后台运行中的任务。
  */
 export const AuthorWritePage: React.FC = () => {
   const { id: bookId = '', n: chapterParam } = useParams<{ id: string; n?: string }>();
@@ -58,17 +100,35 @@ export const AuthorWritePage: React.FC = () => {
   const [chapterTitle, setChapterTitle] = useState('');
   const [sidebarOpen, setSidebarOpen] = useState(true);
 
-  // Director Card (for empty draft chapters)
+  // Director Card (persisted per chapter in localStorage)
   const [directorPrompt, setDirectorPrompt] = useState('');
   const [manualEditorMode, setManualEditorMode] = useState(false);
   const [branchSet, setBranchSet] = useState<BranchSet | null>(null);
-  const [forecasting, setForecasting] = useState(false);
 
-  // Streaming & Busy flags
+  // Server-Side Persistent Tasks Hydration & Polling
+  const [tasksByKind, setTasksByKind] = useState<Partial<Record<ChapterTaskKind, ChapterTaskState>>>(
+    {},
+  );
+  const [workspaceSyncedAt, setWorkspaceSyncedAt] = useState<number>(() => Date.now());
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const [startingTaskKind, setStartingTaskKind] = useState<ChapterTaskKind | null>(null);
+
+  // Guards against stale async responses and duplicate completion handling
   const [loading, setLoading] = useState(true);
-  const [streaming, setStreaming] = useState(false);
-  const streamAbortRef = useRef<AbortController | null>(null);
   const loadSeqRef = useRef<number>(0);
+  const handledTaskIdsRef = useRef<Set<string>>(new Set());
+  const activePolishTaskIdRef = useRef<string | null>(null);
+  const activeTargetRef = useRef<{ bookId: string; chapter: number | null }>({
+    bookId,
+    chapter: resolvedChapter,
+  });
+  activeTargetRef.current = { bookId, chapter: resolvedChapter };
+
+  const isStillActiveTarget = useCallback(
+    (b: string, ch: number) =>
+      activeTargetRef.current.bookId === b && activeTargetRef.current.chapter === ch,
+    [],
+  );
 
   // Plain-Chinese Logic Health & Drawer
   const [blockingIssues, setBlockingIssues] = useState<DiagnosticIssue[]>([]);
@@ -77,12 +137,11 @@ export const AuthorWritePage: React.FC = () => {
   const [checkingHealth, setCheckingHealth] = useState(false);
   const [issuesDrawerOpen, setIssuesDrawerOpen] = useState(false);
 
-  // Calm Red/Green Diff Panel (for 一键精修去水 & 划词改写)
+  // Calm Red/Green Diff Panel (hydrated from completed polish task)
   const [diffOpen, setDiffOpen] = useState(false);
   const [diffTitle, setDiffTitle] = useState('');
   const [diffHunks, setDiffHunks] = useState<DiffHunk[]>([]);
   const [diffDecisions, setDiffDecisions] = useState<Record<string, Decision>>({});
-  const [polishing, setPolishing] = useState(false);
 
   // Inline Selection Revise
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -92,8 +151,7 @@ export const AuthorWritePage: React.FC = () => {
   const [selectionComment, setSelectionComment] = useState('');
   const [selectionBarOpen, setSelectionBarOpen] = useState(false);
 
-  // Finalize & Reopen
-  const [finalizing, setFinalizing] = useState(false);
+  // Guarded Reopen for Finalized Non-Frozen Chapter
   const [reopenModalOpen, setReopenModalOpen] = useState(false);
   const [reopenImpact, setReopenImpact] = useState<ImpactReport | null>(null);
   const [reopening, setReopening] = useState(false);
@@ -110,7 +168,35 @@ export const AuthorWritePage: React.FC = () => {
   const chapterStatus = chapterDetail?.meta.status ?? 'draft';
   const isFrozen = chapterStatus === 'published_frozen';
   const isFinalized = chapterStatus === 'finalized';
+
+  const forecastTask = tasksByKind.forecast;
+  const draftTask = tasksByKind.draft;
+  const polishTask = tasksByKind.polish;
+  const finalizeTask = tasksByKind.finalize;
+
+  const isForecastRunning = forecastTask?.status === 'running' || startingTaskKind === 'forecast';
+  const isDraftRunning = draftTask?.status === 'running' || startingTaskKind === 'draft';
+  const isPolishRunning = polishTask?.status === 'running' || startingTaskKind === 'polish';
+  const isFinalizeRunning = finalizeTask?.status === 'running' || startingTaskKind === 'finalize';
+  const hasAnyRunningTask = Boolean(
+    forecastTask?.status === 'running' ||
+      draftTask?.status === 'running' ||
+      polishTask?.status === 'running' ||
+      finalizeTask?.status === 'running',
+  );
+
   const isReadOnly = chapterDetail === null || chapterStatus !== 'draft';
+  const isEditorLocked = isReadOnly || isDraftRunning || isFinalizeRunning;
+
+  const computeElapsedSeconds = useCallback(
+    (task: ChapterTaskState | undefined): number => {
+      if (!task) return 0;
+      const extraMs =
+        task.status === 'running' ? Math.max(0, nowTick - workspaceSyncedAt) : 0;
+      return Math.max(0, Math.floor((task.elapsed_ms + extraMs) / 1000));
+    },
+    [nowTick, workspaceSyncedAt],
+  );
 
   // Sync URL param into resolvedChapter, or auto-resolve when hitting `/books/:id/write`
   useEffect(() => {
@@ -121,15 +207,14 @@ export const AuthorWritePage: React.FC = () => {
     }
   }, [bookId, chapterParam]);
 
-  // Reset all chapter-scoped transient UI immediately when switching book or chapter
+  // Reset local UI when switching book/chapter — NEVER cancel server-side tasks!
   useEffect(() => {
-    streamAbortRef.current?.abort();
-    streamAbortRef.current = null;
-    setStreaming(false);
     setChapterDetail(null);
     setManualEditorMode(false);
-    setDirectorPrompt('');
     setBranchSet(null);
+    setTasksByKind({});
+    setStartingTaskKind(null);
+    activePolishTaskIdRef.current = null;
     setBlockingIssues([]);
     setAdvisoryIssues([]);
     setHasCheckedHealth(false);
@@ -145,7 +230,20 @@ export const AuthorWritePage: React.FC = () => {
     setMoreOpen(false);
     setNotice(null);
     setError(null);
+
+    if (bookId && resolvedChapter !== null) {
+      setDirectorPrompt(readStoredDirectorPrompt(bookId, resolvedChapter));
+    } else {
+      setDirectorPrompt('');
+    }
   }, [bookId, resolvedChapter]);
+
+  const updateDirectorPrompt = (next: string) => {
+    setDirectorPrompt(next);
+    if (bookId && resolvedChapter !== null) {
+      writeStoredDirectorPrompt(bookId, resolvedChapter, next);
+    }
+  };
 
   // Save handler bound to current chapter
   const handleSaveDraft = useCallback(
@@ -174,12 +272,213 @@ export const AuthorWritePage: React.FC = () => {
     storageKey: `chapter:${bookId}:ch${chapterNum}`,
     remoteValue: chapterDetail?.content ?? '',
     remoteReady: chapterDetail !== null && resolvedChapter !== null,
-    readOnly: isReadOnly,
+    readOnly: isEditorLocked,
     debounceMs: 1000,
     onSave: handleSaveDraft,
   });
+  const acceptRemoteProse = proseDraft.acceptRemote;
 
-  // Load book + chapter list + chapter detail
+  // Silent L1 mechanical logic check
+  const runSilentHealthCheck = useCallback(
+    async (targetChOverride?: number) => {
+      const ch = targetChOverride ?? resolvedChapter;
+      if (!bookId || ch === null) return;
+      const targetBook = bookId;
+      setCheckingHealth(true);
+      try {
+        const report = await api.reviewChapter(targetBook, ch, {
+          run_llm_critic: false,
+          run_reader_sim: false,
+        });
+        if (!isStillActiveTarget(targetBook, ch)) return;
+        setBlockingIssues(report.blocking ?? []);
+        setAdvisoryIssues(report.advisory ?? []);
+        setHasCheckedHealth(true);
+      } catch {
+        // stay quiet unless user explicitly checks in drawer
+      } finally {
+        if (isStillActiveTarget(targetBook, ch)) {
+          setCheckingHealth(false);
+        }
+      }
+    },
+    [bookId, resolvedChapter, isStillActiveTarget],
+  );
+
+  // Sync a freshly fetched ChapterWorkspaceState into local UI cleanly
+  const syncWorkspaceState = useCallback(
+    async (
+      ws: ChapterWorkspaceState,
+      targetCh: number,
+      opts?: { reloadFullChapter?: () => Promise<void> },
+    ) => {
+      const targetBook = bookId;
+      if (!isStillActiveTarget(targetBook, targetCh)) return;
+
+      const byKind: Partial<Record<ChapterTaskKind, ChapterTaskState>> = {};
+      for (const t of ws.tasks ?? []) {
+        byKind[t.kind] = t;
+      }
+      setTasksByKind(byKind);
+      setWorkspaceSyncedAt(Date.now());
+      setNowTick(Date.now());
+
+      // Hydrate latest valid branches (running/completed forecast or persisted latest_branches)
+      const fTask = byKind.forecast;
+      if (fTask?.branch_set && fTask.branch_set.options.length > 0) {
+        setBranchSet(fTask.branch_set);
+      } else if (ws.latest_branches && ws.latest_branches.options.length > 0) {
+        setBranchSet(ws.latest_branches);
+      }
+
+      // Handle completed forecast (hydrate branches and dismiss task once)
+      if (fTask && (fTask.status === 'completed' || fTask.status === 'cancelled')) {
+        const key = `${fTask.task_id}:${fTask.status}`;
+        if (!handledTaskIdsRef.current.has(key)) {
+          handledTaskIdsRef.current.add(key);
+          if (fTask.status === 'completed' && fTask.branch_set) {
+            setBranchSet(fTask.branch_set);
+          }
+          void api.dismissChapterTask(targetBook, targetCh, 'forecast').catch(() => {});
+        }
+      }
+
+      // Handle running / finished draft task
+      const dTask = byKind.draft;
+      if (dTask?.status === 'running') {
+        setManualEditorMode(true);
+      } else if (dTask && (dTask.status === 'completed' || dTask.status === 'cancelled')) {
+        const key = `${dTask.task_id}:${dTask.status}`;
+        if (!handledTaskIdsRef.current.has(key)) {
+          handledTaskIdsRef.current.add(key);
+          const fresh = await api.getChapter(targetBook, targetCh).catch(() => null);
+          if (!isStillActiveTarget(targetBook, targetCh)) return;
+
+          const fallbackPartial = (dTask.partial_content ?? '').trim();
+          if (fresh && (fresh.content.trim() || !fallbackPartial)) {
+            setChapterDetail(fresh);
+            setChapterTitle(fresh.meta.title || `第${targetCh}章`);
+            acceptRemoteProse(fresh.content);
+            setManualEditorMode(true);
+            setChapters((prev) => {
+              const exists = prev.some((c) => c.chapter_index === targetCh);
+              if (!exists) {
+                return [...prev, fresh.meta].sort((a, b) => a.chapter_index - b.chapter_index);
+              }
+              return prev.map((c) => (c.chapter_index === targetCh ? fresh.meta : c));
+            });
+          } else if (fallbackPartial) {
+            acceptRemoteProse(dTask.partial_content ?? '');
+            setManualEditorMode(true);
+          }
+
+          if (dTask.status === 'completed') {
+            const words = fresh?.content
+              ? countCjkWords(fresh.content)
+              : dTask.word_count || countCjkWords(dTask.partial_content ?? '');
+            setNotice(
+              `初稿已完成（约 ${words.toLocaleString('zh-CN')} 字），已为你自动核对前后逻辑。`,
+            );
+            void runSilentHealthCheck(targetCh);
+          } else {
+            setNotice('已暂停生成，已写出的段落已为你安全保存。');
+          }
+          void api.dismissChapterTask(targetBook, targetCh, 'draft').catch(() => {});
+          setTasksByKind((prev) => {
+            const next = { ...prev };
+            delete next.draft;
+            return next;
+          });
+        }
+      }
+
+      // Handle completed polish task -> auto-open Red/Green Diff until applied or closed
+      const pTask = byKind.polish;
+      if (pTask?.status === 'completed') {
+        if (activePolishTaskIdRef.current !== pTask.task_id) {
+          activePolishTaskIdRef.current = pTask.task_id;
+          const hunks = pTask.diff_hunks ?? [];
+          setDiffTitle(
+            pTask.diff_title ||
+              (hunks.length > 0
+                ? `精修润色建议（共 ${hunks.length} 处）`
+                : '精修检查完成'),
+          );
+          setDiffHunks(hunks);
+          const init: Record<string, Decision> = {};
+          for (const h of hunks) init[h.id] = 'pending';
+          setDiffDecisions(init);
+          setDiffOpen(true);
+        }
+      } else if (pTask?.status === 'cancelled') {
+        const key = `${pTask.task_id}:cancelled`;
+        if (!handledTaskIdsRef.current.has(key)) {
+          handledTaskIdsRef.current.add(key);
+          void api.dismissChapterTask(targetBook, targetCh, 'polish').catch(() => {});
+          setTasksByKind((prev) => {
+            const next = { ...prev };
+            delete next.polish;
+            return next;
+          });
+        }
+      }
+
+      // Handle completed finalize task
+      const finTask = byKind.finalize;
+      if (finTask?.status === 'completed' && finTask.finalize_result) {
+        const key = `${finTask.task_id}:completed`;
+        if (!handledTaskIdsRef.current.has(key)) {
+          handledTaskIdsRef.current.add(key);
+          const res = finTask.finalize_result;
+          setBlockingIssues(res.blocking_issues ?? []);
+          setAdvisoryIssues(res.advisory_issues ?? []);
+          setHasCheckedHealth(true);
+
+          void api.dismissChapterTask(targetBook, targetCh, 'finalize').catch(() => {});
+          setTasksByKind((prev) => {
+            const next = { ...prev };
+            delete next.finalize;
+            return next;
+          });
+
+          if (!res.finalized) {
+            setIssuesDrawerOpen(true);
+            setNotice('发现几处逻辑或格式问题，请先处理后再定稿。');
+          } else {
+            setNotice(`第 ${targetCh} 章已定稿，故事脉络与人物状态已自动更新。`);
+            if (opts?.reloadFullChapter) {
+              await opts.reloadFullChapter();
+            } else {
+              const fresh = await api.getChapter(targetBook, targetCh).catch(() => null);
+              if (!isStillActiveTarget(targetBook, targetCh)) return;
+              if (fresh) {
+                setChapterDetail(fresh);
+                setChapterTitle(fresh.meta.title || `第${targetCh}章`);
+                acceptRemoteProse(fresh.content);
+                setChapters((prev) =>
+                  prev.map((c) => (c.chapter_index === targetCh ? fresh.meta : c)),
+                );
+              }
+            }
+          }
+        }
+      } else if (finTask?.status === 'cancelled') {
+        const key = `${finTask.task_id}:cancelled`;
+        if (!handledTaskIdsRef.current.has(key)) {
+          handledTaskIdsRef.current.add(key);
+          void api.dismissChapterTask(targetBook, targetCh, 'finalize').catch(() => {});
+          setTasksByKind((prev) => {
+            const next = { ...prev };
+            delete next.finalize;
+            return next;
+          });
+        }
+      }
+    },
+    [bookId, acceptRemoteProse, runSilentHealthCheck, isStillActiveTarget],
+  );
+
+  // Load book + chapter list + chapter detail + persistent workspace state
   const loadData = useCallback(async () => {
     if (!bookId) return;
     const seq = ++loadSeqRef.current;
@@ -193,7 +492,9 @@ export const AuthorWritePage: React.FC = () => {
       ]);
       if (seq !== loadSeqRef.current) return;
       if (bookRes) setBookTitle(bookRes.summary.title);
-      const sorted = (listRes.chapters ?? []).slice().sort((a, b) => a.chapter_index - b.chapter_index);
+      const sorted = (listRes.chapters ?? [])
+        .slice()
+        .sort((a, b) => a.chapter_index - b.chapter_index);
       setChapters(sorted);
       if (cruiseRes) setCruise(cruiseRes);
 
@@ -208,7 +509,10 @@ export const AuthorWritePage: React.FC = () => {
         return;
       }
 
-      const detail = await api.getChapter(bookId, targetCh).catch(() => null);
+      const [detail, workspace] = await Promise.all([
+        api.getChapter(bookId, targetCh).catch(() => null),
+        api.getChapterWorkspaceState(bookId, targetCh).catch(() => null),
+      ]);
       if (seq !== loadSeqRef.current) return;
 
       if (detail) {
@@ -237,6 +541,10 @@ export const AuthorWritePage: React.FC = () => {
         });
         setChapterTitle(`第${targetCh}章`);
       }
+
+      if (workspace) {
+        await syncWorkspaceState(workspace, targetCh);
+      }
     } catch {
       if (seq !== loadSeqRef.current) return;
       setError('加载章节内容失败，请稍后刷新页面。');
@@ -245,13 +553,50 @@ export const AuthorWritePage: React.FC = () => {
         setLoading(false);
       }
     }
-  }, [bookId, resolvedChapter, navigate]);
+  }, [bookId, resolvedChapter, navigate, syncWorkspaceState]);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
 
-  // Poll auto-run status calmly when running
+  // Smart Polling: 600ms while draft is running, 1000ms while any other task is running.
+  // Unmount ONLY clears local timers — NEVER cancels server-side tasks!
+  useEffect(() => {
+    if (!bookId || resolvedChapter === null || !hasAnyRunningTask) return;
+    const pollMs = draftTask?.status === 'running' ? 600 : 1000;
+    const targetCh = resolvedChapter;
+    let active = true;
+
+    const pollOnce = async () => {
+      try {
+        const ws = await api.getChapterWorkspaceState(bookId, targetCh);
+        if (!active) return;
+        await syncWorkspaceState(ws, targetCh, {
+          reloadFullChapter: async () => {
+            if (active) await loadData();
+          },
+        });
+      } catch {
+        // tolerate transient poll errors smoothly
+      }
+    };
+
+    const pollTimer = window.setInterval(() => {
+      void pollOnce();
+    }, pollMs);
+
+    const tickTimer = window.setInterval(() => {
+      if (active) setNowTick(Date.now());
+    }, 1000);
+
+    return () => {
+      active = false;
+      window.clearInterval(pollTimer);
+      window.clearInterval(tickTimer);
+    };
+  }, [bookId, resolvedChapter, hasAnyRunningTask, draftTask?.status, syncWorkspaceState, loadData]);
+
+  // Poll auto-run cruise status calmly when running
   useEffect(() => {
     if (cruise?.status !== 'running') return;
     const id = window.setInterval(() => {
@@ -263,150 +608,90 @@ export const AuthorWritePage: React.FC = () => {
     return () => window.clearInterval(id);
   }, [bookId, cruise?.status]);
 
-  // Silent L1 mechanical logic check
-  const runSilentHealthCheck = useCallback(async () => {
-    if (!bookId || resolvedChapter === null) return;
-    setCheckingHealth(true);
-    try {
-      const report = await api.reviewChapter(bookId, resolvedChapter, {
-        run_llm_critic: false,
-        run_reader_sim: false,
-      });
-      setBlockingIssues(report.blocking ?? []);
-      setAdvisoryIssues(report.advisory ?? []);
-      setHasCheckedHealth(true);
-    } catch {
-      // keep quiet unless author explicitly opened drawer
-    } finally {
-      setCheckingHealth(false);
-    }
-  }, [bookId, resolvedChapter]);
-
-  // Stream draft (used by both "直接写这一章" and choosing one of 3 story branches)
-  const startDraftStream = async (steeringOverride?: string) => {
-    if (isReadOnly || streaming || resolvedChapter === null) return;
-    setStreaming(true);
-    setManualEditorMode(true);
-    setBranchSet(null);
+  // Trigger server-side persistent Draft task
+  const startDraftTask = async (steeringOverride?: string) => {
+    if (isReadOnly || isDraftRunning || resolvedChapter === null) return;
+    setStartingTaskKind('draft');
     setError(null);
     setNotice(null);
-
-    const controller = new AbortController();
-    streamAbortRef.current = controller;
-    let accumulated = '';
     const steering = (steeringOverride ?? directorPrompt).trim();
-
     try {
-      await streamSsePost(
-        `/api/v1/books/${encodeURIComponent(bookId)}/chapters/${resolvedChapter}/draft`,
-        { steering_note: steering || undefined },
-        {
-          onEvent: (ev) => {
-            try {
-              const payload = JSON.parse(ev.data) as Record<string, unknown>;
-              if (ev.event === 'token' && typeof payload.text === 'string') {
-                accumulated += payload.text;
-                proseDraft.setValue(accumulated, { autoSave: false });
-              } else if (ev.event === 'done') {
-                if (typeof payload.content === 'string') accumulated = payload.content;
-                proseDraft.setValue(accumulated, { autoSave: true });
-              } else if (ev.event === 'error' && typeof payload.message === 'string') {
-                setError(payload.message);
-              }
-            } catch {
-              if (ev.event === 'token') {
-                accumulated += ev.data;
-                proseDraft.setValue(accumulated, { autoSave: false });
-              }
-            }
-          },
-        },
-        controller.signal,
-      );
-
-      if (accumulated) {
-        await proseDraft.flushSave(accumulated);
-        setNotice(`初稿已完成（约 ${countCjkWords(accumulated).toLocaleString('zh-CN')} 字），正在自动核对前后逻辑…`);
-        await runSilentHealthCheck();
+      const task = await api.startDraftTask(bookId, resolvedChapter, {
+        steering_note: steering || undefined,
+        title: chapterTitle || `第${resolvedChapter}章`,
+      });
+      // Clear stored prompt once successfully handed off to server draft task
+      if (directorPrompt.trim()) {
+        updateDirectorPrompt('');
       }
-    } catch {
-      if (controller.signal.aborted) return;
-      setError('生成过程中断，已写出的段落已为你保留。');
-      if (accumulated) {
-        proseDraft.setValue(accumulated, { autoSave: true });
-      }
+      setManualEditorMode(true);
+      setTasksByKind((prev) => ({ ...prev, draft: task }));
+      setWorkspaceSyncedAt(Date.now());
+      setNowTick(Date.now());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '启动起草失败，请稍后重试。');
     } finally {
-      setStreaming(false);
-      streamAbortRef.current = null;
+      setStartingTaskKind(null);
     }
   };
 
-  const handleStopStream = () => {
-    streamAbortRef.current?.abort();
-    setStreaming(false);
-    void proseDraft.flushSave();
-    setNotice('已暂停生成，当前正文已自动保存。');
-  };
-
-  // Forecast 3 story directions
+  // Trigger server-side persistent Forecast task (3 plain-Chinese branches)
   const handleForecastBranches = async () => {
-    if (forecasting || resolvedChapter === null) return;
-    setForecasting(true);
+    if (isForecastRunning || resolvedChapter === null) return;
+    setStartingTaskKind('forecast');
     setError(null);
+    setNotice(null);
     try {
-      const res = await api.forecastBranches(bookId, {
-        chapter_index: resolvedChapter,
+      const task = await api.startForecastTask(bookId, resolvedChapter, {
         num_options: 3,
         prompt_hint: directorPrompt.trim() || undefined,
       });
-      setBranchSet(res);
-    } catch {
-      setError('推演剧情走向失败，请稍后再试。');
+      setTasksByKind((prev) => ({ ...prev, forecast: task }));
+      setWorkspaceSyncedAt(Date.now());
+      setNowTick(Date.now());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '推演剧情走向失败，请稍后再试。');
     } finally {
-      setForecasting(false);
+      setStartingTaskKind(null);
     }
   };
 
   const handlePickBranch = async (optionId: string, optionSummary: string) => {
-    if (!branchSet) return;
+    if (!branchSet || isDraftRunning) return;
     setError(null);
     try {
       await api.selectBranch(bookId, branchSet.id, optionId);
-      await startDraftStream(optionSummary);
+      await startDraftTask(optionSummary);
     } catch {
       setError('选定走向失败，请重试。');
     }
   };
 
-  // Polish / Cut Fluff -> Calm Red/Green Diff
+  // Trigger server-side persistent Polish (Cut Fluff) task
   const handlePolishCut = async () => {
-    if (isReadOnly || polishing || !proseDraft.value.trim()) return;
-    setPolishing(true);
+    if (isEditorLocked || isPolishRunning || !proseDraft.value.trim()) return;
+    setStartingTaskKind('polish');
     setError(null);
     try {
       await proseDraft.flushSave();
-      const res = await api.cutDiffChapter(bookId, chapterNum, 400);
-      const hunks = res.hunks ?? [];
-      setDiffTitle(
-        hunks.length > 0
-          ? `精修去水建议（可精简约 ${res.total_words_cut} 字冗余描写）`
-          : '精修检查完成',
-      );
-      setDiffHunks(hunks);
-      const init: Record<string, Decision> = {};
-      for (const h of hunks) init[h.id] = 'pending';
-      setDiffDecisions(init);
-      setDiffOpen(true);
-    } catch {
-      setError('精修建议生成失败，请稍后再试。');
+      const task = await api.startPolishTask(bookId, chapterNum, {
+        mode: 'cut',
+        target_cut_words: 400,
+      });
+      activePolishTaskIdRef.current = null;
+      setTasksByKind((prev) => ({ ...prev, polish: task }));
+      setWorkspaceSyncedAt(Date.now());
+      setNowTick(Date.now());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '启动精修去水失败，请稍后再试。');
     } finally {
-      setPolishing(false);
+      setStartingTaskKind(null);
     }
   };
 
-  // Inline Text Selection Revise
+  // Inline Text Selection Revise -> server-side persistent Polish (annotate) task
   const handleProseSelect = () => {
-    if (isReadOnly) return;
+    if (isEditorLocked) return;
     const el = textareaRef.current;
     if (!el) return;
     const start = el.selectionStart ?? 0;
@@ -424,8 +709,10 @@ export const AuthorWritePage: React.FC = () => {
 
   const handleSelectionRevise = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isReadOnly || !selectionQuote.trim() || !selectionComment.trim()) return;
-    setPolishing(true);
+    if (isEditorLocked || isPolishRunning || !selectionQuote.trim() || !selectionComment.trim()) {
+      return;
+    }
+    setStartingTaskKind('polish');
     setError(null);
     try {
       await proseDraft.flushSave();
@@ -433,29 +720,44 @@ export const AuthorWritePage: React.FC = () => {
       const start = selectionEnd > selectionStart ? selectionStart : Math.max(0, idx);
       const end =
         selectionEnd > selectionStart ? selectionEnd : start + selectionQuote.trim().length;
-      const res = await api.annotateReviseChapter(bookId, chapterNum, [
-        {
-          id: `author_rev_${Date.now()}`,
-          start_offset: start,
-          end_offset: end,
-          selected_text: selectionQuote.trim(),
-          comment: selectionComment.trim(),
-        },
-      ]);
-      const hunks = res.hunks ?? [];
-      setDiffTitle('按你的意见生成的改写方案');
-      setDiffHunks(hunks);
-      const init: Record<string, Decision> = {};
-      for (const h of hunks) init[h.id] = 'pending';
-      setDiffDecisions(init);
-      setDiffOpen(true);
+      const task = await api.startPolishTask(bookId, chapterNum, {
+        mode: 'annotate',
+        annotations: [
+          {
+            id: `author_rev_${Date.now()}`,
+            start_offset: start,
+            end_offset: end,
+            selected_text: selectionQuote.trim(),
+            comment: selectionComment.trim(),
+          },
+        ],
+      });
+      activePolishTaskIdRef.current = null;
+      setTasksByKind((prev) => ({ ...prev, polish: task }));
+      setWorkspaceSyncedAt(Date.now());
+      setNowTick(Date.now());
       setSelectionBarOpen(false);
       setSelectionComment('');
-    } catch {
-      setError('局部改写失败，请稍后重试。');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '启动局部改写失败，请稍后重试。');
     } finally {
-      setPolishing(false);
+      setStartingTaskKind(null);
     }
+  };
+
+  const handleCloseDiff = async () => {
+    setDiffOpen(false);
+    activePolishTaskIdRef.current = null;
+    try {
+      await api.dismissChapterTask(bookId, chapterNum, 'polish');
+    } catch {
+      // ignore if already dismissed
+    }
+    setTasksByKind((prev) => {
+      const next = { ...prev };
+      delete next.polish;
+      return next;
+    });
   };
 
   const handleApplyDiff = async (acceptAllNow = false) => {
@@ -465,39 +767,97 @@ export const AuthorWritePage: React.FC = () => {
     const merged = applyAcceptedHunks(proseDraft.value, diffHunks, finalDecisions);
     proseDraft.setValue(merged, { autoSave: true });
     await proseDraft.flushSave(merged);
-    setDiffOpen(false);
+    await handleCloseDiff();
     setNotice('修改已应用到正文并自动保存。');
     void runSilentHealthCheck();
   };
 
-  // 1-Click Quick Finalize (Silent Background Event Extraction + Commit)
+  // Trigger server-side persistent Finalize task
   const handleQuickFinalize = async () => {
-    if (isReadOnly || finalizing || !proseDraft.value.trim()) return;
-    setFinalizing(true);
+    if (isEditorLocked || isFinalizeRunning || !proseDraft.value.trim()) return;
+    setStartingTaskKind('finalize');
     setError(null);
     setNotice(null);
     try {
-      const res = await api.quickFinalizeChapter(bookId, chapterNum, {
+      const task = await api.startFinalizeTask(bookId, chapterNum, {
         content: proseDraft.value,
         title: chapterTitle || `第${chapterNum}章`,
         ack_advisory: true,
       });
-      setBlockingIssues(res.blocking_issues ?? []);
-      setAdvisoryIssues(res.advisory_issues ?? []);
-      setHasCheckedHealth(true);
+      setTasksByKind((prev) => ({ ...prev, finalize: task }));
+      setWorkspaceSyncedAt(Date.now());
+      setNowTick(Date.now());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '定稿失败，请稍后重试。');
+    } finally {
+      setStartingTaskKind(null);
+    }
+  };
 
-      if (!res.finalized) {
-        setIssuesDrawerOpen(true);
-        setNotice('发现几处逻辑或格式问题，请先处理后再定稿。');
+  const handleCancelTask = async (kind: ChapterTaskKind) => {
+    const targetBook = bookId;
+    const targetCh = chapterNum;
+    try {
+      const updated = await api.cancelChapterTask(targetBook, targetCh, kind);
+      if (!isStillActiveTarget(targetBook, targetCh)) return;
+
+      if (updated.status === 'running') {
+        // e.g. draft saving partial content before flipping to cancelled — keep polling!
+        setTasksByKind((prev) => ({ ...prev, [kind]: updated }));
+        setWorkspaceSyncedAt(Date.now());
+        setNowTick(Date.now());
         return;
       }
 
-      setNotice(`第 ${chapterNum} 章已定稿，故事脉络与人物状态已自动更新。`);
-      await loadData();
+      if (updated.status === 'cancelled') {
+        if (kind === 'draft') {
+          await syncWorkspaceState(
+            { book_id: targetBook, chapter_index: targetCh, tasks: [updated] },
+            targetCh,
+          );
+        } else {
+          void api.dismissChapterTask(targetBook, targetCh, kind).catch(() => {});
+          setTasksByKind((prev) => {
+            const next = { ...prev };
+            delete next[kind];
+            return next;
+          });
+          setNotice(`已取消${taskKindLabel(kind)}。`);
+        }
+        return;
+      }
+
+      setTasksByKind((prev) => ({ ...prev, [kind]: updated }));
     } catch {
-      setError('定稿失败，请稍后重试。');
-    } finally {
-      setFinalizing(false);
+      if (isStillActiveTarget(targetBook, targetCh)) {
+        setError(`取消${taskKindLabel(kind)}失败，请重试。`);
+      }
+    }
+  };
+
+  const handleDismissTask = async (kind: ChapterTaskKind) => {
+    try {
+      await api.dismissChapterTask(bookId, chapterNum, kind);
+    } catch {
+      // ignore
+    }
+    setTasksByKind((prev) => {
+      const next = { ...prev };
+      delete next[kind];
+      return next;
+    });
+  };
+
+  const handleRetryTask = async (kind: ChapterTaskKind) => {
+    await handleDismissTask(kind);
+    if (kind === 'forecast') {
+      await handleForecastBranches();
+    } else if (kind === 'draft') {
+      await startDraftTask();
+    } else if (kind === 'polish') {
+      await handlePolishCut();
+    } else if (kind === 'finalize') {
+      await handleQuickFinalize();
     }
   };
 
@@ -509,7 +869,11 @@ export const AuthorWritePage: React.FC = () => {
       const imp = await api.getImpact(bookId, chapterNum);
       setReopenImpact(imp);
     } catch {
-      setReopenImpact({ chapter_index: chapterNum, affected_chapters: [], dependent_events_count: 0 });
+      setReopenImpact({
+        chapter_index: chapterNum,
+        affected_chapters: [],
+        dependent_events_count: 0,
+      });
     }
   };
 
@@ -579,12 +943,21 @@ export const AuthorWritePage: React.FC = () => {
     el.scrollTop = Math.max(0, (lineNum - 4) * 32);
   };
 
-  const liveWords = useMemo(() => countCjkWords(proseDraft.value), [proseDraft.value]);
+  const displayedProse =
+    draftTask?.status === 'running' ? (draftTask.partial_content ?? '') : proseDraft.value;
+  const liveWords = useMemo(
+    () =>
+      draftTask?.status === 'running'
+        ? draftTask.word_count || countCjkWords(displayedProse)
+        : countCjkWords(displayedProse),
+    [draftTask?.status, draftTask?.word_count, displayedProse],
+  );
+
   const showDirectorCard =
     !loading &&
     chapterStatus === 'draft' &&
-    !proseDraft.value.trim() &&
-    !streaming &&
+    !displayedProse.trim() &&
+    !isDraftRunning &&
     !manualEditorMode;
 
   const humanBlocking = useMemo(() => blockingIssues.map(humanizeDiagnostic), [blockingIssues]);
@@ -596,6 +969,14 @@ export const AuthorWritePage: React.FC = () => {
     : blockingIssues.length > 0
       ? 'blocked'
       : 'clean';
+
+  const failedTasks = useMemo(
+    () =>
+      (['forecast', 'draft', 'polish', 'finalize'] as ChapterTaskKind[])
+        .map((k) => tasksByKind[k])
+        .filter((t): t is ChapterTaskState => Boolean(t && t.status === 'failed')),
+    [tasksByKind],
+  );
 
   return (
     <div className="flex min-h-[calc(100vh-3.5rem)] bg-[var(--nf-bg)]">
@@ -708,7 +1089,7 @@ export const AuthorWritePage: React.FC = () => {
               <span className="text-xs text-[var(--nf-ink-muted)]">
                 第 {chapterNum} 章 · {liveWords.toLocaleString('zh-CN')} 字
               </span>
-              {!isReadOnly && (
+              {!isReadOnly && !isDraftRunning && (
                 <SaveStateBadge
                   state={proseDraft.saveState}
                   error={proseDraft.saveError}
@@ -749,6 +1130,7 @@ export const AuthorWritePage: React.FC = () => {
                     data-testid="nf-write-health-pill"
                     data-state={healthState}
                     aria-label="查看本章逻辑一致性检查结果"
+                    disabled={isDraftRunning}
                     onClick={() => {
                       if (!hasCheckedHealth) {
                         void runSilentHealthCheck().then(() => setIssuesDrawerOpen(true));
@@ -778,21 +1160,26 @@ export const AuthorWritePage: React.FC = () => {
                     type="button"
                     data-testid="nf-write-polish-btn"
                     aria-label="一键精修去水"
-                    disabled={polishing || streaming || !proseDraft.value.trim()}
+                    disabled={
+                      isPolishRunning ||
+                      isDraftRunning ||
+                      isFinalizeRunning ||
+                      !proseDraft.value.trim()
+                    }
                     onClick={() => void handlePolishCut()}
                     className="nf-btn rounded-full px-3 py-1.5 text-xs"
                   >
                     <Scissors className="h-3.5 w-3.5" />
-                    {polishing ? '精修中…' : '一键精修去水'}
+                    {isPolishRunning ? '精修中…' : '一键精修去水'}
                   </button>
 
-                  {/* 3. Inline Selection Revise toggle (also auto-opens on text selection) */}
+                  {/* 3. Inline Selection Revise toggle */}
                   <button
                     type="button"
                     data-testid="nf-write-revise-toggle"
                     data-state={selectionBarOpen ? 'open' : 'closed'}
                     aria-label="按意见局部改写选中段落"
-                    disabled={streaming || !proseDraft.value.trim()}
+                    disabled={isDraftRunning || isFinalizeRunning || !proseDraft.value.trim()}
                     onClick={() => setSelectionBarOpen((v) => !v)}
                     className="nf-btn rounded-full px-3 py-1.5 text-xs"
                   >
@@ -805,12 +1192,17 @@ export const AuthorWritePage: React.FC = () => {
                     type="button"
                     data-testid="nf-write-finalize-btn"
                     aria-label="一键定稿本章"
-                    disabled={finalizing || streaming || !proseDraft.value.trim()}
+                    disabled={
+                      isFinalizeRunning ||
+                      isDraftRunning ||
+                      isPolishRunning ||
+                      !proseDraft.value.trim()
+                    }
                     onClick={() => void handleQuickFinalize()}
                     className="nf-btn nf-btn-jade rounded-full px-4 py-1.5 text-xs"
                   >
                     <Check className="h-3.5 w-3.5" />
-                    {finalizing ? '定稿中…' : '定稿'}
+                    {isFinalizeRunning ? '定稿中…' : '定稿'}
                   </button>
                 </>
               ) : null}
@@ -919,7 +1311,8 @@ export const AuthorWritePage: React.FC = () => {
                 className="rounded-xl border border-[var(--nf-accent)]/30 bg-[var(--nf-accent-soft)]/50 px-4 py-3 text-xs flex items-center justify-between gap-3"
               >
                 <span>
-                  正在后台连续创作第 {cruise.current_chapter} 章（计划至第 {cruise.end_chapter} 章）…
+                  正在后台连续创作第 {cruise.current_chapter} 章（计划至第 {cruise.end_chapter}{' '}
+                  章）…
                 </span>
                 <button
                   type="button"
@@ -932,6 +1325,43 @@ export const AuthorWritePage: React.FC = () => {
                 </button>
               </div>
             )}
+
+            {/* Persistent Task Failed Banners (plain Chinese with Retry + Close) */}
+            {failedTasks.map((ft) => (
+              <div
+                key={ft.task_id}
+                role="alert"
+                data-testid={`nf-write-task-error-${ft.kind}`}
+                data-state="failed"
+                className="rounded-xl border border-[var(--nf-crimson)]/40 bg-[var(--nf-crimson-soft)] px-4 py-3 text-sm text-[var(--nf-crimson)] flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="flex-1 min-w-[200px]">
+                  <span className="font-semibold">{taskKindLabel(ft.kind)}未完成：</span>
+                  <span>{ft.error || '请稍后重试。'}</span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    data-testid={`nf-write-task-retry-${ft.kind}`}
+                    aria-label={`重试${taskKindLabel(ft.kind)}`}
+                    onClick={() => void handleRetryTask(ft.kind)}
+                    className="nf-btn rounded-full px-3 py-1 text-xs"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    重试
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`nf-write-task-dismiss-${ft.kind}`}
+                    aria-label={`关闭${taskKindLabel(ft.kind)}错误提示`}
+                    onClick={() => void handleDismissTask(ft.kind)}
+                    className="nf-btn nf-btn-ghost rounded-full px-2.5 py-1 text-xs"
+                  >
+                    关闭
+                  </button>
+                </div>
+              </div>
+            ))}
 
             {/* Calm Notice & Error */}
             {error && (
@@ -966,6 +1396,60 @@ export const AuthorWritePage: React.FC = () => {
               </div>
             )}
 
+            {/* Persistent Polish Progress Banner */}
+            {polishTask?.status === 'running' && (
+              <div
+                data-testid="nf-write-polish-progress"
+                data-state="running"
+                aria-label="正在精修润色进度提示"
+                className="rounded-xl border border-[var(--nf-accent)]/40 bg-[var(--nf-accent-soft)]/50 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+              >
+                <div className="flex items-center gap-2 text-[var(--nf-accent)] font-medium">
+                  <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+                  <span>
+                    {polishTask.stage || '正在精修润色…'} 已用时 {computeElapsedSeconds(polishTask)}{' '}
+                    秒，切换页面也不会中断
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="nf-write-polish-cancel"
+                  aria-label="取消正在进行的精修润色"
+                  onClick={() => void handleCancelTask('polish')}
+                  className="nf-btn rounded-full py-1 px-3 text-xs"
+                >
+                  取消
+                </button>
+              </div>
+            )}
+
+            {/* Persistent Finalize Progress Banner */}
+            {finalizeTask?.status === 'running' && (
+              <div
+                data-testid="nf-write-finalize-progress"
+                data-state="running"
+                aria-label="正在核对逻辑并定稿进度提示"
+                className="rounded-xl border border-[var(--nf-jade)]/40 bg-[var(--nf-jade-soft)]/70 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+              >
+                <div className="flex items-center gap-2 text-[var(--nf-jade)] font-medium">
+                  <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+                  <span>
+                    {finalizeTask.stage || '正在核对逻辑并更新故事记忆…'} 已用时{' '}
+                    {computeElapsedSeconds(finalizeTask)} 秒，切换页面也不会中断
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="nf-write-finalize-cancel"
+                  aria-label="取消正在进行的定稿流程"
+                  onClick={() => void handleCancelTask('finalize')}
+                  className="nf-btn rounded-full py-1 px-3 text-xs"
+                >
+                  取消
+                </button>
+              </div>
+            )}
+
             {/* Chapter Heading */}
             <header className="flex flex-col gap-2">
               {isReadOnly ? (
@@ -981,6 +1465,7 @@ export const AuthorWritePage: React.FC = () => {
                   onBlur={() => {
                     if (
                       !isReadOnly &&
+                      !isDraftRunning &&
                       chapterTitle.trim() &&
                       chapterTitle !== chapterDetail?.meta.title
                     ) {
@@ -1036,7 +1521,7 @@ export const AuthorWritePage: React.FC = () => {
                   data-testid="nf-write-director-prompt"
                   aria-label="说说这章你想写什么"
                   value={directorPrompt}
-                  onChange={(e) => setDirectorPrompt(e.target.value)}
+                  onChange={(e) => updateDirectorPrompt(e.target.value)}
                   placeholder="说说这章你想写什么（可留空，AI 会顺着上一章接着写）"
                   className="nf-input nf-serif text-base leading-relaxed w-full p-4"
                 />
@@ -1046,7 +1531,8 @@ export const AuthorWritePage: React.FC = () => {
                     type="button"
                     data-testid="nf-write-start-draft"
                     aria-label="直接写这一章"
-                    onClick={() => void startDraftStream()}
+                    disabled={isDraftRunning}
+                    onClick={() => void startDraftTask()}
                     className="nf-btn nf-btn-primary rounded-full px-6 py-2.5 text-sm"
                   >
                     <Sparkles className="h-4 w-4" />
@@ -1057,12 +1543,12 @@ export const AuthorWritePage: React.FC = () => {
                     type="button"
                     data-testid="nf-write-forecast-btn"
                     aria-label="先看 3 个剧情走向"
-                    disabled={forecasting}
+                    disabled={isForecastRunning}
                     onClick={() => void handleForecastBranches()}
                     className="nf-btn rounded-full px-5 py-2.5 text-sm"
                   >
                     <Compass className="h-4 w-4" />
-                    {forecasting ? '构思走向中…' : '先看 3 个剧情走向'}
+                    {isForecastRunning ? '构思走向中…' : '先看 3 个剧情走向'}
                   </button>
 
                   <button
@@ -1076,57 +1562,126 @@ export const AuthorWritePage: React.FC = () => {
                   </button>
                 </div>
 
-                {/* 3 Plain-Chinese Story Direction Cards */}
+                {/* Warm Animated Forecast Progress Card (survives navigation & refresh!) */}
+                {forecastTask?.status === 'running' && (
+                  <div
+                    data-testid="nf-write-forecast-progress"
+                    data-state="running"
+                    aria-label="正在构思剧情走向进度卡片"
+                    className="rounded-xl border border-[var(--nf-accent)]/35 bg-[var(--nf-accent-soft)]/35 p-4 flex flex-wrap items-center justify-between gap-3"
+                  >
+                    <div className="flex items-center gap-3">
+                      <Loader2 className="h-5 w-5 animate-spin text-[var(--nf-accent)] shrink-0" />
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-sm font-medium text-[var(--nf-ink)]">
+                          {forecastTask.stage || '正在结合前文与人物动机，构思 3 个不同走向…'}
+                        </span>
+                        <span className="text-xs text-[var(--nf-ink-secondary)]">
+                          已用时 {computeElapsedSeconds(forecastTask)} 秒，切换页面也不会中断
+                        </span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="nf-write-forecast-cancel"
+                      aria-label="取消正在进行的剧情走向构思"
+                      onClick={() => void handleCancelTask('forecast')}
+                      className="nf-btn rounded-full px-3.5 py-1.5 text-xs"
+                    >
+                      取消
+                    </button>
+                  </div>
+                )}
+
+                {/* 3 Plain-Chinese Story Direction Cards (persisted across tabs & reloads!) */}
                 {branchSet && branchSet.options.length > 0 && (
                   <div className="flex flex-col gap-3 pt-4 border-t border-[var(--nf-border)]">
-                    <div className="text-xs font-medium text-[var(--nf-ink-secondary)]">
-                      点选一个你喜欢的剧情走向，将立即按此展开起草：
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-[var(--nf-ink-secondary)]">
+                        点选一个你喜欢的剧情走向，将立即按此展开起草：
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="nf-write-forecast-retry"
+                        aria-label="重新构思 3 个剧情走向"
+                        disabled={isForecastRunning}
+                        onClick={() => void handleForecastBranches()}
+                        className="nf-btn nf-btn-ghost rounded-full px-3 py-1 text-xs text-[var(--nf-ink-muted)]"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        重新构思 3 个走向
+                      </button>
                     </div>
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                      {branchSet.options.map((opt, idx) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          data-testid={`nf-write-branch-card-${idx}`}
-                          aria-label={`选择走向 ${opt.title} 并立即起草`}
-                          onClick={() => void handlePickBranch(opt.id, `${opt.title}：${opt.summary}`)}
-                          className="text-left rounded-xl border border-[var(--nf-border-strong)] bg-[var(--nf-bg)] hover:border-[var(--nf-accent)] p-4 flex flex-col justify-between gap-3 cursor-pointer transition-colors"
-                        >
-                          <div className="flex flex-col gap-1.5">
-                            <div className="nf-serif text-sm font-bold text-[var(--nf-ink)]">
-                              {opt.title}
+                      {branchSet.options.map((opt, idx) => {
+                        const openingHook =
+                          opt.opening_hook || opt.blueprint_draft?.opening_hook || '';
+                        const closingHook =
+                          opt.closing_hook || opt.blueprint_draft?.closing_hook || '';
+                        return (
+                          <button
+                            key={opt.id || idx}
+                            type="button"
+                            data-testid={`nf-write-branch-card-${idx}`}
+                            aria-label={`选择走向 ${opt.title} 并立即起草`}
+                            disabled={isDraftRunning}
+                            onClick={() =>
+                              void handlePickBranch(opt.id, `${opt.title}：${opt.summary}`)
+                            }
+                            className="text-left rounded-xl border border-[var(--nf-border-strong)] bg-[var(--nf-bg)] hover:border-[var(--nf-accent)] p-4 flex flex-col justify-between gap-3 cursor-pointer transition-colors"
+                          >
+                            <div className="flex flex-col gap-2">
+                              <div className="nf-serif text-sm font-bold text-[var(--nf-ink)]">
+                                {opt.title}
+                              </div>
+                              <p className="text-xs text-[var(--nf-ink-secondary)] leading-relaxed m-0">
+                                {opt.summary}
+                              </p>
+                              {openingHook && (
+                                <p className="text-[11px] text-[var(--nf-ink-muted)] m-0 leading-relaxed">
+                                  开篇切入：{openingHook}
+                                </p>
+                              )}
+                              {closingHook && (
+                                <p className="text-[11px] text-[var(--nf-accent)] m-0 leading-relaxed">
+                                  章末悬念：{closingHook}
+                                </p>
+                              )}
                             </div>
-                            <p className="text-xs text-[var(--nf-ink-secondary)] leading-relaxed m-0">
-                              {opt.summary}
-                            </p>
-                          </div>
-                          {opt.character_cost && (
-                            <div className="text-[11px] text-[var(--nf-ink-muted)] pt-2 border-t border-[var(--nf-border)]">
-                              代价：{opt.character_cost}
-                            </div>
-                          )}
-                        </button>
-                      ))}
+                            {opt.character_cost && (
+                              <div className="text-[11px] text-[var(--nf-ink-muted)] pt-2 border-t border-[var(--nf-border)]">
+                                代价：{opt.character_cost}
+                              </div>
+                            )}
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
                 )}
               </section>
             )}
 
-            {/* Streaming Stop Bar */}
-            {streaming && (
+            {/* Server-Side Live Draft Progress Banner */}
+            {draftTask?.status === 'running' && (
               <div
                 data-testid="nf-write-streaming-bar"
-                className="rounded-xl border border-[var(--nf-accent)]/40 bg-[var(--nf-accent-soft)]/50 px-4 py-2.5 flex items-center justify-between text-xs"
+                data-state="running"
+                aria-label="章节正在后台起草进度栏"
+                className="rounded-xl border border-[var(--nf-accent)]/40 bg-[var(--nf-accent-soft)]/50 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
               >
-                <span className="text-[var(--nf-accent)] font-medium">
-                  正在为你顺笔起草第 {chapterNum} 章…
-                </span>
+                <div className="flex items-center gap-2 text-[var(--nf-accent)] font-medium">
+                  <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+                  <span>
+                    正在为你顺笔起草第 {chapterNum} 章… 已写 {liveWords.toLocaleString('zh-CN')} 字 ·
+                    已用时 {computeElapsedSeconds(draftTask)} 秒，切换页面不会中断
+                  </span>
+                </div>
                 <button
                   type="button"
                   data-testid="nf-write-stop-stream"
                   aria-label="暂停起草并保留已写内容"
-                  onClick={handleStopStream}
+                  onClick={() => void handleCancelTask('draft')}
                   className="nf-btn nf-btn-danger rounded-full py-1 px-3 text-xs"
                 >
                   <Square className="h-3 w-3" />
@@ -1179,7 +1734,7 @@ export const AuthorWritePage: React.FC = () => {
                       type="button"
                       data-testid="nf-write-diff-close"
                       aria-label="关闭改写对比视图"
-                      onClick={() => setDiffOpen(false)}
+                      onClick={() => void handleCloseDiff()}
                       className="nf-btn nf-btn-ghost rounded-full px-3 py-1.5 text-xs"
                     >
                       关闭
@@ -1219,7 +1774,10 @@ export const AuthorWritePage: React.FC = () => {
                                 data-state={state === 'accepted' ? 'active' : 'inactive'}
                                 aria-label={`采纳第 ${idx + 1} 处改法`}
                                 onClick={() =>
-                                  setDiffDecisions((prev) => ({ ...prev, [hunk.id]: 'accepted' }))
+                                  setDiffDecisions((prev) => ({
+                                    ...prev,
+                                    [hunk.id]: 'accepted',
+                                  }))
                                 }
                                 className={`nf-btn rounded-full py-1 px-3 text-xs ${
                                   state === 'accepted' ? 'nf-btn-jade' : ''
@@ -1233,7 +1791,10 @@ export const AuthorWritePage: React.FC = () => {
                                 data-state={state === 'rejected' ? 'active' : 'inactive'}
                                 aria-label={`保留第 ${idx + 1} 处原句`}
                                 onClick={() =>
-                                  setDiffDecisions((prev) => ({ ...prev, [hunk.id]: 'rejected' }))
+                                  setDiffDecisions((prev) => ({
+                                    ...prev,
+                                    [hunk.id]: 'rejected',
+                                  }))
                                 }
                                 className={`nf-btn rounded-full py-1 px-3 text-xs ${
                                   state === 'rejected' ? 'nf-btn-danger' : ''
@@ -1263,7 +1824,7 @@ export const AuthorWritePage: React.FC = () => {
             )}
 
             {/* Inline Text Selection Revise Sticky Bar */}
-            {!isReadOnly && selectionBarOpen && !showDirectorCard && (
+            {!isEditorLocked && selectionBarOpen && !showDirectorCard && (
               <form
                 onSubmit={handleSelectionRevise}
                 data-testid="nf-write-selection-bar"
@@ -1305,35 +1866,36 @@ export const AuthorWritePage: React.FC = () => {
                     type="submit"
                     data-testid="nf-write-selection-submit"
                     aria-label="按意见改写"
-                    disabled={polishing || !selectionQuote.trim() || !selectionComment.trim()}
+                    disabled={isPolishRunning || !selectionQuote.trim() || !selectionComment.trim()}
                     className="nf-btn nf-btn-primary rounded-full px-4 py-1.5 text-xs"
                   >
-                    {polishing ? '改写中…' : '按意见改'}
+                    {isPolishRunning ? '改写中…' : '按意见改'}
                   </button>
                 </div>
               </form>
             )}
 
-            {/* CASE 2: Serene Read-Only Paper View (published_frozen or finalized) */}
-            {!loading && !showDirectorCard && isReadOnly && (
+            {/* CASE 2: Serene Read-Only Paper View (published_frozen, finalized, or live streaming) */}
+            {!loading && !showDirectorCard && (isReadOnly || isDraftRunning) && (
               <article
                 data-testid="nf-write-reader-view"
-                data-state={chapterStatus}
+                data-state={isDraftRunning ? 'streaming' : chapterStatus}
                 aria-label="章节正文阅读区"
                 className="nf-serif text-[18px] leading-[1.9] text-[var(--nf-ink)] whitespace-pre-wrap break-words py-2"
               >
-                {proseDraft.value || '本章暂无正文。'}
+                {displayedProse || (isDraftRunning ? '正在落笔第一段…' : '本章暂无正文。')}
               </article>
             )}
 
-            {/* CASE 3: Calm Paper Prose Editor (draft) */}
-            {!loading && !showDirectorCard && !isReadOnly && (
+            {/* CASE 3: Calm Paper Prose Editor (editable draft) */}
+            {!loading && !showDirectorCard && !isReadOnly && !isDraftRunning && (
               <textarea
                 ref={textareaRef}
                 rows={24}
                 data-testid="nf-write-prose-editor"
-                data-state={streaming ? 'streaming' : 'editable'}
+                data-state="editable"
                 aria-label="章节正文写作区"
+                readOnly={isFinalizeRunning}
                 value={proseDraft.value}
                 onSelect={handleProseSelect}
                 onChange={(e) => proseDraft.setValue(e.target.value)}

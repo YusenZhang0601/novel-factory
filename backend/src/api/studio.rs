@@ -9,16 +9,21 @@ use crate::models::review::{
 };
 use crate::pipeline::context_pack::{build_context_pack_sync, ContextPack};
 use crate::pipeline::cruise::CruiseState;
+use crate::pipeline::tasks::{
+    ChapterTaskState, ChapterWorkspaceState, TaskBeginResult, TASK_KIND_DRAFT, TASK_KIND_FINALIZE,
+    TASK_KIND_FORECAST, TASK_KIND_POLISH,
+};
 use crate::pipeline::workflows::{
-    chapter_session_id, run_adversarial_cut, run_annotate_revise, run_extract_events,
-    run_sepia_critic,
+    chapter_session_id, run_adversarial_cut, run_annotate_revise, run_branch_forecast,
+    run_extract_events, run_sepia_critic,
 };
 use crate::storage::{
     atomic_write_sync,
     book_fs::{
         book_dir, chapter_meta_path, chapter_tokens_used_sync, infer_default_world_time_sync,
         list_runs_for_book_sync, load_blueprint_sync, load_book_config_sync, load_canon_sync,
-        log_run_usage_sync, read_chapter_content_sync, save_chapter_draft_sync,
+        load_latest_valid_branches_sync, log_run_usage_sync, read_chapter_content_sync,
+        save_chapter_draft_sync,
     },
     count_words,
     events::{append_events_sync, read_events_sync},
@@ -33,6 +38,7 @@ use crate::world::solver::{run_all_solvers, SolverInput};
 use crate::AppState;
 use axum::{
     extract::{Path, Query, State},
+    http::StatusCode,
     response::sse::{Event as SseEvent, KeepAlive, Sse},
     Json,
 };
@@ -191,7 +197,7 @@ pub struct QuickFinalizeRequest {
     pub ack_advisory: bool,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct QuickFinalizeResponse {
     pub finalized: bool,
     pub chapter_index: u32,
@@ -203,6 +209,37 @@ pub struct QuickFinalizeResponse {
     pub summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageMetrics>,
+}
+
+#[derive(Debug, Deserialize, Default, ToSchema)]
+pub struct StartForecastTaskRequest {
+    #[serde(default)]
+    pub num_options: Option<usize>,
+    #[serde(default)]
+    pub prompt_hint: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default, ToSchema)]
+pub struct StartDraftTaskRequest {
+    #[serde(default)]
+    pub steering_note: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct StartPolishTaskRequest {
+    /// "cut" | "annotate"
+    pub mode: String,
+    #[serde(default)]
+    pub target_cut_words: Option<u32>,
+    #[serde(default)]
+    pub annotations: Option<Vec<InlineAnnotation>>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DismissTaskResponse {
+    pub dismissed: bool,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -515,6 +552,7 @@ pub async fn draft_chapter_sse(
             dynamic_user_prompt: suffix,
             logical_session_id: chapter_session_id(&id, n),
             temperature_override: None,
+            reasoning_effort_override: None,
             max_tokens_override: None,
             chapter_tokens_so_far: used_tokens,
             book_max_tokens_per_chapter: book_cfg.max_tokens_per_chapter,
@@ -917,6 +955,19 @@ pub async fn quick_finalize_chapter(
     Path((id, n)): Path<(String, u32)>,
     Json(req): Json<QuickFinalizeRequest>,
 ) -> AppResult<Json<QuickFinalizeResponse>> {
+    let resp = execute_quick_finalize(&state, id, n, req, None).await?;
+    Ok(Json(resp))
+}
+
+/// Core reusable `quick-finalize` implementation shared by the synchronous endpoint and background finalize task.
+/// Honors optional `cancel_rx` across Phase 2 (LLM extraction) AND Phase 3 (under per-book lock before disk mutation).
+pub async fn execute_quick_finalize(
+    state: &AppState,
+    id: String,
+    n: u32,
+    req: QuickFinalizeRequest,
+    mut cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> AppResult<QuickFinalizeResponse> {
     enum Phase1Outcome {
         EarlyReturn(QuickFinalizeResponse),
         Proceed {
@@ -1087,7 +1138,7 @@ pub async fn quick_finalize_chapter(
     };
 
     let (report, draft, sha, world_time, title, pov, strand) = match phase1 {
-        Phase1Outcome::EarlyReturn(early) => return Ok(Json(early)),
+        Phase1Outcome::EarlyReturn(early) => return Ok(early),
         Phase1Outcome::Proceed {
             report,
             draft,
@@ -1099,13 +1150,27 @@ pub async fn quick_finalize_chapter(
         } => (report, draft, sha, world_time, title, pov, strand),
     };
 
-    // Phase 2: Silently extract structured WorldEvents outside lock; gracefully fall back to CHAPTER_SUMMARY on LLM hiccups
+    // Check cancellation before starting Phase 2 LLM extraction
+    if cancel_rx.as_ref().map(|r| *r.borrow()).unwrap_or(false) {
+        return Err(AppError::conflict("TASK_CANCELLED", "定稿任务已取消"));
+    }
+
+    // Phase 2: Silently extract structured WorldEvents outside lock; abort immediately on cancel_rx
     let mut events_to_commit: Vec<WorldEvent> = Vec::new();
     let mut llm_usage: Option<UsageMetrics> = None;
     if !draft.trim().is_empty() {
-        if let Ok((_, proposed, solver_rep, usage)) =
-            run_extract_events(&state.data_dir, &state.config, &state.llm, &id, n).await
-        {
+        let extract_fut = run_extract_events(&state.data_dir, &state.config, &state.llm, &id, n);
+        let extract_res = if let Some(ref mut rx) = cancel_rx {
+            tokio::select! {
+                _ = rx.changed() => {
+                    return Err(AppError::conflict("TASK_CANCELLED", "定稿任务已取消"));
+                }
+                res = extract_fut => res,
+            }
+        } else {
+            extract_fut.await
+        };
+        if let Ok((_, proposed, solver_rep, usage)) = extract_res {
             llm_usage = Some(usage);
             if solver_rep.passed_blocking && !proposed.is_empty() {
                 events_to_commit = proposed;
@@ -1113,9 +1178,12 @@ pub async fn quick_finalize_chapter(
         }
     }
 
-    // Phase 3: Re-acquire per-book lock, re-check frozen/finalized/SHA guards (TOCTOU safe), and atomically commit + fsync
+    // Phase 3: Re-acquire per-book lock, re-check cancellation + frozen/finalized/SHA guards (TOCTOU safe), and atomically commit + fsync
     let lock = state.locks.lock_for(&id).await;
     let _guard = lock.lock().await;
+    if cancel_rx.as_ref().map(|r| *r.borrow()).unwrap_or(false) {
+        return Err(AppError::conflict("TASK_CANCELLED", "定稿任务已取消"));
+    }
     let data_dir = state.data_dir.clone();
     let id_c = id.clone();
     let advisory_issues = report.advisory;
@@ -1255,7 +1323,650 @@ pub async fn quick_finalize_chapter(
     })
     .await??;
 
-    Ok(Json(resp))
+    Ok(resp)
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/books/{id}/chapters/{n}/workspace-state",
+    params(("id" = String, Path), ("n" = u32, Path)),
+    responses((status = 200, body = ChapterWorkspaceState)),
+    tag = "Studio"
+)]
+pub async fn get_chapter_workspace_state(
+    State(state): State<AppState>,
+    Path((id, n)): Path<(String, u32)>,
+) -> AppResult<Json<ChapterWorkspaceState>> {
+    let data_dir = state.data_dir.clone();
+    let id_c = id.clone();
+    let latest_branches = tokio::task::spawn_blocking(move || -> AppResult<_> {
+        let dir = book_dir(&data_dir, &id_c)?;
+        if !dir.exists() {
+            return Err(AppError::NotFound(format!("Book '{id_c}' not found")));
+        }
+        load_latest_valid_branches_sync(&dir, n)
+    })
+    .await??;
+
+    let tasks = state.tasks.list_for_chapter(&id, n).await;
+    Ok(Json(ChapterWorkspaceState {
+        book_id: id,
+        chapter_index: n,
+        tasks,
+        latest_branches,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/books/{id}/chapters/{n}/tasks/forecast",
+    params(("id" = String, Path), ("n" = u32, Path)),
+    request_body = StartForecastTaskRequest,
+    responses((status = 202, body = ChapterTaskState)),
+    tag = "Studio"
+)]
+pub async fn start_forecast_task(
+    State(state): State<AppState>,
+    Path((id, n)): Path<(String, u32)>,
+    Json(req): Json<StartForecastTaskRequest>,
+) -> AppResult<(StatusCode, Json<ChapterTaskState>)> {
+    let data_dir = state.data_dir.clone();
+    let id_check = id.clone();
+    tokio::task::spawn_blocking(move || -> AppResult<()> {
+        let dir = book_dir(&data_dir, &id_check)?;
+        if !dir.exists() {
+            return Err(AppError::NotFound(format!("Book '{id_check}' not found")));
+        }
+        Ok(())
+    })
+    .await??;
+
+    let begin = state
+        .tasks
+        .try_begin(&id, n, TASK_KIND_FORECAST, "正在构思 3 个剧情走向…")
+        .await?;
+
+    let (task_state, mut cancel_rx) = match begin {
+        TaskBeginResult::AlreadyRunning(existing) => {
+            return Ok((StatusCode::ACCEPTED, Json(existing)));
+        }
+        TaskBeginResult::Started { state, cancel_rx } => (state, cancel_rx),
+    };
+
+    let st = state.clone();
+    let book_id = id.clone();
+    let task_id = task_state.task_id.clone();
+    let num_options = req.num_options.unwrap_or(3).clamp(2, 3);
+    let hint = req.prompt_hint;
+
+    tokio::spawn(async move {
+        let fut = run_branch_forecast(
+            &st.data_dir,
+            &st.config,
+            &st.llm,
+            &book_id,
+            n,
+            num_options,
+            hint.as_deref(),
+        );
+        let outcome = tokio::select! {
+            _ = cancel_rx.changed() => return,
+            res = fut => res,
+        };
+
+        if *cancel_rx.borrow() {
+            return;
+        }
+
+        match outcome {
+            Ok(branch_set) => {
+                let data_dir_s = st.data_dir.clone();
+                let book_id_s = book_id.clone();
+                let bs_save = branch_set.clone();
+                let persist_res = tokio::task::spawn_blocking(move || -> AppResult<()> {
+                    let dir = book_dir(&data_dir_s, &book_id_s)?;
+                    let bytes = serde_json::to_vec_pretty(&bs_save)?;
+                    atomic_write_sync(
+                        &dir.join("plans/branches").join(format!("{}.json", bs_save.id)),
+                        &bytes,
+                    )
+                })
+                .await;
+                match persist_res {
+                    Ok(Ok(())) => {
+                        st.tasks
+                            .complete_forecast(&book_id, n, &task_id, branch_set)
+                            .await;
+                    }
+                    Ok(Err(e)) => {
+                        st.tasks
+                            .fail(&book_id, n, TASK_KIND_FORECAST, &task_id, e.to_string())
+                            .await;
+                    }
+                    Err(e) => {
+                        st.tasks
+                            .fail(&book_id, n, TASK_KIND_FORECAST, &task_id, e.to_string())
+                            .await;
+                    }
+                }
+            }
+            Err(e) => {
+                st.tasks
+                    .fail(&book_id, n, TASK_KIND_FORECAST, &task_id, e.to_string())
+                    .await;
+            }
+        }
+    });
+
+    Ok((StatusCode::ACCEPTED, Json(task_state)))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/books/{id}/chapters/{n}/tasks/draft",
+    params(("id" = String, Path), ("n" = u32, Path)),
+    request_body = StartDraftTaskRequest,
+    responses((status = 202, body = ChapterTaskState)),
+    tag = "Studio"
+)]
+pub async fn start_draft_task(
+    State(state): State<AppState>,
+    Path((id, n)): Path<(String, u32)>,
+    Json(req): Json<StartDraftTaskRequest>,
+) -> AppResult<(StatusCode, Json<ChapterTaskState>)> {
+    let data_dir = state.data_dir.clone();
+    let snap = state.config.snapshot();
+    let id_check = id.clone();
+    let steering = req.steering_note.clone();
+
+    let (bdir, pack, book_cfg, used_tokens) =
+        tokio::task::spawn_blocking(move || -> AppResult<_> {
+            let dir = book_dir(&data_dir, &id_check)?;
+            if !dir.exists() {
+                return Err(AppError::NotFound(format!("Book '{id_check}' not found")));
+            }
+            let conn = open_db_sync(&db_path_for(&dir))?;
+            if let Some(meta) = get_chapter_meta_sync(&conn, n)? {
+                if meta.status == ChapterStatus::PublishedFrozen {
+                    return Err(AppError::conflict(
+                        "CHAPTER_PUBLISHED_FROZEN",
+                        format!("Chapter {} is published_frozen and cannot be drafted over", n),
+                    ));
+                }
+                if meta.status == ChapterStatus::Finalized {
+                    return Err(AppError::conflict(
+                        "CHAPTER_FINALIZED_REOPEN_REQUIRED",
+                        format!("Chapter {} is finalized; reopen before drafting", n),
+                    ));
+                }
+            }
+            let cfg = load_book_config_sync(&dir)?;
+            let used = chapter_tokens_used_sync(&dir, n);
+            let pack = build_context_pack_sync(
+                &data_dir,
+                &dir,
+                &snap,
+                n,
+                &HashSet::new(),
+                &HashSet::new(),
+                steering.as_deref(),
+            )?;
+            Ok((dir, pack, cfg, used))
+        })
+        .await??;
+
+    let begin = state
+        .tasks
+        .try_begin(
+            &id,
+            n,
+            TASK_KIND_DRAFT,
+            format!("正在为你顺笔起草第 {} 章…", n),
+        )
+        .await?;
+
+    let (task_state, mut cancel_rx) = match begin {
+        TaskBeginResult::AlreadyRunning(existing) => {
+            return Ok((StatusCode::ACCEPTED, Json(existing)));
+        }
+        TaskBeginResult::Started { state, cancel_rx } => (state, cancel_rx),
+    };
+
+    let (prefix, suffix) = pack.render_prompts();
+    let st = state.clone();
+    let book_id = id.clone();
+    let task_id = task_state.task_id.clone();
+    let req_title = req.title;
+
+    tokio::spawn(async move {
+        if *cancel_rx.borrow() {
+            st.tasks
+                .complete_draft(&book_id, n, &task_id, String::new(), 0, true)
+                .await;
+            return;
+        }
+
+        let stream_fut = st.llm.stream_complete(LlmRequest {
+            role: "writer".to_string(),
+            immutable_system_prefix: prefix,
+            dynamic_user_prompt: suffix,
+            logical_session_id: chapter_session_id(&book_id, n),
+            temperature_override: None,
+            reasoning_effort_override: None,
+            max_tokens_override: None,
+            chapter_tokens_so_far: used_tokens,
+            book_max_tokens_per_chapter: book_cfg.max_tokens_per_chapter,
+        });
+
+        let rx_res = tokio::select! {
+            _ = cancel_rx.changed() => {
+                st.tasks
+                    .complete_draft(&book_id, n, &task_id, String::new(), 0, true)
+                    .await;
+                return;
+            }
+            res = stream_fut => res,
+        };
+
+        let mut rx = match rx_res {
+            Ok(r) => r,
+            Err(e) => {
+                st.tasks
+                    .fail(&book_id, n, TASK_KIND_DRAFT, &task_id, e.to_string())
+                    .await;
+                return;
+            }
+        };
+
+        let mut acc = String::new();
+        let mut final_usage: Option<UsageMetrics> = None;
+        let mut was_cancelled = false;
+        let mut stream_error: Option<String> = None;
+
+        loop {
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    was_cancelled = true;
+                    break;
+                }
+                maybe_delta = rx.recv() => {
+                    match maybe_delta {
+                        Some(StreamDelta::Token(t)) => {
+                            acc.push_str(&t);
+                            let wc = count_words(&acc);
+                            st.tasks
+                                .update_draft_progress(
+                                    &book_id,
+                                    n,
+                                    &task_id,
+                                    acc.clone(),
+                                    wc,
+                                    format!("正在为你顺笔起草第 {} 章…", n),
+                                )
+                                .await;
+                        }
+                        Some(StreamDelta::Reasoning(_)) => {}
+                        Some(StreamDelta::Done(resp)) => {
+                            if !resp.content.is_empty() {
+                                acc = resp.content;
+                            }
+                            final_usage = Some(resp.usage);
+                            break;
+                        }
+                        Some(StreamDelta::Error(msg)) => {
+                            stream_error = Some(msg);
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        // Persist non-empty text atomically on BOTH normal completion AND cancellation/partial error
+        if !acc.trim().is_empty() {
+            let lock = st.locks.lock_for(&book_id).await;
+            let _guard = lock.lock().await;
+            let bdir_s = bdir.clone();
+            let bid_s = book_id.clone();
+            let text_s = acc.clone();
+            let title_s = req_title.clone();
+            let usage_s = final_usage.clone();
+
+            let _ = tokio::task::spawn_blocking(move || -> AppResult<()> {
+                let conn = open_db_sync(&db_path_for(&bdir_s))?;
+                if let Some(meta) = get_chapter_meta_sync(&conn, n)? {
+                    if meta.status == ChapterStatus::PublishedFrozen
+                        || meta.status == ChapterStatus::Finalized
+                    {
+                        return Ok(());
+                    }
+                }
+                save_chapter_draft_sync(&bdir_s, n, title_s, &text_s, None, None, None)?;
+                if let Some(u) = usage_s {
+                    let _ = log_run_usage_sync(
+                        &bdir_s,
+                        &bid_s,
+                        Some(n),
+                        if was_cancelled { "draft_task_cancelled" } else { "draft_task" },
+                        &u,
+                        "ok",
+                    );
+                }
+                Ok(())
+            })
+            .await;
+        }
+
+        if let Some(err_msg) = stream_error {
+            if !was_cancelled {
+                st.tasks
+                    .fail(&book_id, n, TASK_KIND_DRAFT, &task_id, err_msg)
+                    .await;
+                return;
+            }
+        }
+
+        let wc = count_words(&acc);
+        st.tasks
+            .complete_draft(&book_id, n, &task_id, acc, wc, was_cancelled)
+            .await;
+    });
+
+    Ok((StatusCode::ACCEPTED, Json(task_state)))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/books/{id}/chapters/{n}/tasks/polish",
+    params(("id" = String, Path), ("n" = u32, Path)),
+    request_body = StartPolishTaskRequest,
+    responses((status = 202, body = ChapterTaskState)),
+    tag = "Studio"
+)]
+pub async fn start_polish_task(
+    State(state): State<AppState>,
+    Path((id, n)): Path<(String, u32)>,
+    Json(req): Json<StartPolishTaskRequest>,
+) -> AppResult<(StatusCode, Json<ChapterTaskState>)> {
+    let mode = req.mode.trim().to_ascii_lowercase();
+    if mode != "cut" && mode != "annotate" {
+        return Err(AppError::BadRequest(format!(
+            "Invalid polish mode '{}': expected 'cut' or 'annotate'",
+            req.mode
+        )));
+    }
+    if mode == "annotate" && req.annotations.as_ref().map(|a| a.is_empty()).unwrap_or(true) {
+        return Err(AppError::BadRequest(
+            "mode='annotate' requires non-empty annotations".to_string(),
+        ));
+    }
+
+    let data_dir = state.data_dir.clone();
+    let id_check = id.clone();
+    tokio::task::spawn_blocking(move || -> AppResult<()> {
+        let dir = book_dir(&data_dir, &id_check)?;
+        if !dir.exists() {
+            return Err(AppError::NotFound(format!("Book '{id_check}' not found")));
+        }
+        let conn = open_db_sync(&db_path_for(&dir))?;
+        if let Some(meta) = get_chapter_meta_sync(&conn, n)? {
+            if meta.status == ChapterStatus::PublishedFrozen {
+                return Err(AppError::conflict(
+                    "CHAPTER_PUBLISHED_FROZEN",
+                    format!("Chapter {} is published_frozen and read-only", n),
+                ));
+            }
+            if meta.status == ChapterStatus::Finalized {
+                return Err(AppError::conflict(
+                    "CHAPTER_FINALIZED_REOPEN_REQUIRED",
+                    format!("Chapter {} is finalized; reopen before polishing", n),
+                ));
+            }
+        }
+        let draft = read_chapter_content_sync(&dir, n)?;
+        if draft.trim().is_empty() {
+            return Err(AppError::BadRequest(format!(
+                "Chapter {} draft is empty; write prose before polishing",
+                n
+            )));
+        }
+        Ok(())
+    })
+    .await??;
+
+    let stage_text = if mode == "cut" {
+        "正在精修润色、收紧冗余段落…"
+    } else {
+        "正在按你的修改意见打磨对应段落…"
+    };
+    let begin = state
+        .tasks
+        .try_begin(&id, n, TASK_KIND_POLISH, stage_text)
+        .await?;
+
+    let (task_state, mut cancel_rx) = match begin {
+        TaskBeginResult::AlreadyRunning(existing) => {
+            return Ok((StatusCode::ACCEPTED, Json(existing)));
+        }
+        TaskBeginResult::Started { state, cancel_rx } => (state, cancel_rx),
+    };
+
+    let st = state.clone();
+    let book_id = id.clone();
+    let task_id = task_state.task_id.clone();
+    let target_cut = req.target_cut_words.unwrap_or(400);
+    let annotations = req.annotations.unwrap_or_default();
+
+    tokio::spawn(async move {
+        if mode == "cut" {
+            let fut = run_adversarial_cut(
+                &st.data_dir,
+                &st.config,
+                &st.llm,
+                &book_id,
+                n,
+                target_cut,
+            );
+            let outcome = tokio::select! {
+                _ = cancel_rx.changed() => return,
+                res = fut => res,
+            };
+            if *cancel_rx.borrow() {
+                return;
+            }
+            match outcome {
+                Ok((_, _, _, hunks, words_cut, _)) => {
+                    st.tasks
+                        .complete_polish(
+                            &book_id,
+                            n,
+                            &task_id,
+                            "一键精修去水建议".to_string(),
+                            hunks,
+                            Some(words_cut),
+                        )
+                        .await;
+                }
+                Err(e) => {
+                    st.tasks
+                        .fail(&book_id, n, TASK_KIND_POLISH, &task_id, e.to_string())
+                        .await;
+                }
+            }
+        } else {
+            let fut = run_annotate_revise(
+                &st.data_dir,
+                &st.config,
+                &st.llm,
+                &book_id,
+                n,
+                &annotations,
+            );
+            let outcome = tokio::select! {
+                _ = cancel_rx.changed() => return,
+                res = fut => res,
+            };
+            if *cancel_rx.borrow() {
+                return;
+            }
+            match outcome {
+                Ok((_, _, _, hunks, _)) => {
+                    st.tasks
+                        .complete_polish(
+                            &book_id,
+                            n,
+                            &task_id,
+                            "按修改意见调整建议".to_string(),
+                            hunks,
+                            None,
+                        )
+                        .await;
+                }
+                Err(e) => {
+                    st.tasks
+                        .fail(&book_id, n, TASK_KIND_POLISH, &task_id, e.to_string())
+                        .await;
+                }
+            }
+        }
+    });
+
+    Ok((StatusCode::ACCEPTED, Json(task_state)))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/books/{id}/chapters/{n}/tasks/finalize",
+    params(("id" = String, Path), ("n" = u32, Path)),
+    request_body = QuickFinalizeRequest,
+    responses((status = 202, body = ChapterTaskState)),
+    tag = "Studio"
+)]
+pub async fn start_finalize_task(
+    State(state): State<AppState>,
+    Path((id, n)): Path<(String, u32)>,
+    Json(req): Json<QuickFinalizeRequest>,
+) -> AppResult<(StatusCode, Json<ChapterTaskState>)> {
+    let data_dir = state.data_dir.clone();
+    let id_check = id.clone();
+    let req_content_opt = req.content.clone();
+
+    tokio::task::spawn_blocking(move || -> AppResult<()> {
+        let dir = book_dir(&data_dir, &id_check)?;
+        if !dir.exists() {
+            return Err(AppError::NotFound(format!("Book '{id_check}' not found")));
+        }
+        let conn = open_db_sync(&db_path_for(&dir))?;
+        if let Some(meta) = get_chapter_meta_sync(&conn, n)? {
+            if meta.status == ChapterStatus::PublishedFrozen {
+                return Err(AppError::conflict(
+                    "CHAPTER_PUBLISHED_FROZEN",
+                    format!("Chapter {} is published_frozen and read-only", n),
+                ));
+            }
+            if meta.status == ChapterStatus::Finalized && req_content_opt.is_some() {
+                return Err(AppError::conflict(
+                    "CHAPTER_FINALIZED_REOPEN_REQUIRED",
+                    format!("Chapter {} is already finalized; reopen before editing", n),
+                ));
+            }
+        }
+        let effective_content = match req_content_opt {
+            Some(c) => c,
+            None => read_chapter_content_sync(&dir, n)?,
+        };
+        if effective_content.trim().is_empty() {
+            return Err(AppError::BadRequest(format!(
+                "Chapter {} content is empty and cannot be finalized",
+                n
+            )));
+        }
+        Ok(())
+    })
+    .await??;
+
+    let begin = state
+        .tasks
+        .try_begin(
+            &id,
+            n,
+            TASK_KIND_FINALIZE,
+            "正在核对逻辑并更新故事记忆…",
+        )
+        .await?;
+
+    let (task_state, cancel_rx) = match begin {
+        TaskBeginResult::AlreadyRunning(existing) => {
+            return Ok((StatusCode::ACCEPTED, Json(existing)));
+        }
+        TaskBeginResult::Started { state, cancel_rx } => (state, cancel_rx),
+    };
+
+    let st = state.clone();
+    let book_id = id.clone();
+    let task_id = task_state.task_id.clone();
+
+    tokio::spawn(async move {
+        let cancel_check = cancel_rx.clone();
+        match execute_quick_finalize(&st, book_id.clone(), n, req, Some(cancel_rx)).await {
+            Ok(result) => {
+                st.tasks
+                    .complete_finalize(&book_id, n, &task_id, result)
+                    .await;
+            }
+            Err(AppError::Conflict { ref code, .. }) if code == "TASK_CANCELLED" => {
+                st.tasks
+                    .mark_cancelled(&book_id, n, TASK_KIND_FINALIZE, &task_id, "已取消定稿")
+                    .await;
+            }
+            Err(e) => {
+                if *cancel_check.borrow() {
+                    st.tasks
+                        .mark_cancelled(&book_id, n, TASK_KIND_FINALIZE, &task_id, "已取消定稿")
+                        .await;
+                } else {
+                    st.tasks
+                        .fail(&book_id, n, TASK_KIND_FINALIZE, &task_id, e.to_string())
+                        .await;
+                }
+            }
+        }
+    });
+
+    Ok((StatusCode::ACCEPTED, Json(task_state)))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/books/{id}/chapters/{n}/tasks/{kind}/cancel",
+    params(("id" = String, Path), ("n" = u32, Path), ("kind" = String, Path)),
+    responses((status = 200, body = ChapterTaskState)),
+    tag = "Studio"
+)]
+pub async fn cancel_chapter_task(
+    State(state): State<AppState>,
+    Path((id, n, kind)): Path<(String, u32, String)>,
+) -> AppResult<Json<ChapterTaskState>> {
+    let _ = book_dir(&state.data_dir, &id)?;
+    let updated = state.tasks.cancel(&id, n, &kind).await?;
+    Ok(Json(updated))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/books/{id}/chapters/{n}/tasks/{kind}/dismiss",
+    params(("id" = String, Path), ("n" = u32, Path), ("kind" = String, Path)),
+    responses((status = 200, body = DismissTaskResponse)),
+    tag = "Studio"
+)]
+pub async fn dismiss_chapter_task(
+    State(state): State<AppState>,
+    Path((id, n, kind)): Path<(String, u32, String)>,
+) -> AppResult<Json<DismissTaskResponse>> {
+    let _ = book_dir(&state.data_dir, &id)?;
+    let dismissed = state.tasks.dismiss(&id, n, &kind).await?;
+    Ok(Json(DismissTaskResponse { dismissed }))
 }
 
 #[utoipa::path(

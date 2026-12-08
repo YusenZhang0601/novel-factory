@@ -28,7 +28,7 @@ struct EmbeddedFrontend;
 #[openapi(
     info(
         title = "Novel Factory API",
-        version = "0.2.0",
+        version = "0.2.1",
         description = "Stateless Rust World-Simulation (Fabula) & Narrative Craft (Sjuzhet) API — Dual-Citizen Human/Agent Workbench",
         license(name = "AGPL-3.0-or-later")
     ),
@@ -67,6 +67,13 @@ struct EmbeddedFrontend;
         studio::extract_events_chapter,
         studio::commit_chapter,
         studio::quick_finalize_chapter,
+        studio::get_chapter_workspace_state,
+        studio::start_forecast_task,
+        studio::start_draft_task,
+        studio::start_polish_task,
+        studio::start_finalize_task,
+        studio::cancel_chapter_task,
+        studio::dismiss_chapter_task,
         studio::cruise_start,
         studio::cruise_status,
         studio::cruise_pause,
@@ -174,6 +181,8 @@ struct EmbeddedFrontend;
         crate::pipeline::context_pack::ContextPack,
         crate::pipeline::cruise::CruiseLogEntry,
         crate::pipeline::cruise::CruiseState,
+        crate::pipeline::tasks::ChapterTaskState,
+        crate::pipeline::tasks::ChapterWorkspaceState,
         books::BooksListResponse,
         books::CreateBookRequest,
         books::DeletedResponse,
@@ -206,6 +215,10 @@ struct EmbeddedFrontend;
         studio::CommitChapterResponse,
         studio::QuickFinalizeRequest,
         studio::QuickFinalizeResponse,
+        studio::StartForecastTaskRequest,
+        studio::StartDraftTaskRequest,
+        studio::StartPolishTaskRequest,
+        studio::DismissTaskResponse,
         studio::CruiseStartRequest,
         studio::CruiseSteerRequest,
         studio::CruiseSteerResponse,
@@ -483,6 +496,34 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/books/{id}/chapters/{n}/quick-finalize",
             post(studio::quick_finalize_chapter),
+        )
+        .route(
+            "/books/{id}/chapters/{n}/workspace-state",
+            get(studio::get_chapter_workspace_state),
+        )
+        .route(
+            "/books/{id}/chapters/{n}/tasks/forecast",
+            post(studio::start_forecast_task),
+        )
+        .route(
+            "/books/{id}/chapters/{n}/tasks/draft",
+            post(studio::start_draft_task),
+        )
+        .route(
+            "/books/{id}/chapters/{n}/tasks/polish",
+            post(studio::start_polish_task),
+        )
+        .route(
+            "/books/{id}/chapters/{n}/tasks/finalize",
+            post(studio::start_finalize_task),
+        )
+        .route(
+            "/books/{id}/chapters/{n}/tasks/{kind}/cancel",
+            post(studio::cancel_chapter_task),
+        )
+        .route(
+            "/books/{id}/chapters/{n}/tasks/{kind}/dismiss",
+            post(studio::dismiss_chapter_task),
         )
         .route("/books/{id}/cruise/start", post(studio::cruise_start))
         .route("/books/{id}/cruise/status", get(studio::cruise_status))

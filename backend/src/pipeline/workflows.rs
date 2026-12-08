@@ -441,8 +441,14 @@ pub fn parse_arc_output(
     }
 }
 
-/// Parses Branch Forecast options tolerating float `tension_score` (e.g. `8.5` in `branch_forecast.md`).
-pub fn parse_branch_options(raw: &str, chapter_index: u32) -> Vec<BranchOption> {
+/// Parses Branch Forecast options tolerating float `tension_score` and optional `blueprint_draft`.
+/// Synthesizes `blueprint_draft` using top-level `opening_hook`/`closing_hook` and monotonic `inferred_world_time`
+/// when `blueprint_draft` is omitted, and drops any malformed options missing title or summary.
+pub fn parse_branch_options(
+    raw: &str,
+    chapter_index: u32,
+    inferred_world_time: f64,
+) -> Vec<BranchOption> {
     #[derive(Deserialize)]
     struct RawBranchOpt {
         #[serde(default)]
@@ -458,6 +464,10 @@ pub fn parse_branch_options(raw: &str, chapter_index: u32) -> Vec<BranchOption> 
         #[serde(default)]
         foreshadow_impact: String,
         #[serde(default)]
+        opening_hook: String,
+        #[serde(default)]
+        closing_hook: String,
+        #[serde(default)]
         blueprint_draft: Option<SceneBlueprint>,
     }
     #[derive(Deserialize)]
@@ -468,27 +478,78 @@ pub fn parse_branch_options(raw: &str, chapter_index: u32) -> Vec<BranchOption> 
 
     let raw_opts = parse_llm_json::<BranchEnvelope>(raw)
         .map(|e| e.options)
+        .or_else(|_| parse_llm_json::<Vec<RawBranchOpt>>(raw))
         .unwrap_or_default();
 
     raw_opts
         .into_iter()
+        .filter(|o| !o.title.trim().is_empty() && !o.summary.trim().is_empty())
         .enumerate()
         .map(|(idx, o)| {
-            let mut bp = o
-                .blueprint_draft
-                .unwrap_or_else(|| SceneBlueprint::empty(chapter_index));
+            let mut bp = match o.blueprint_draft {
+                Some(mut existing) => {
+                    existing.chapter_index = chapter_index;
+                    if existing.world_time <= 0.0
+                        && !existing.narrative_mode.eq_ignore_ascii_case("flashback")
+                    {
+                        existing.world_time = inferred_world_time;
+                    }
+                    if existing.title.trim().is_empty() {
+                        existing.title = o.title.trim().to_string();
+                    }
+                    if existing.opening_hook.trim().is_empty() && !o.opening_hook.trim().is_empty()
+                    {
+                        existing.opening_hook = o.opening_hook.trim().to_string();
+                    }
+                    if existing.closing_hook.trim().is_empty() && !o.closing_hook.trim().is_empty()
+                    {
+                        existing.closing_hook = o.closing_hook.trim().to_string();
+                    }
+                    if existing.notes.trim().is_empty() {
+                        existing.notes = o.summary.trim().to_string();
+                    }
+                    existing
+                }
+                None => {
+                    let mut synth = SceneBlueprint::empty(chapter_index);
+                    synth.title = o.title.trim().to_string();
+                    synth.world_time = inferred_world_time;
+                    synth.opening_hook = o.opening_hook.trim().to_string();
+                    synth.closing_hook = o.closing_hook.trim().to_string();
+                    synth.notes = o.summary.trim().to_string();
+                    synth
+                }
+            };
             bp.chapter_index = chapter_index;
+
+            let open_hook = if !o.opening_hook.trim().is_empty() {
+                Some(o.opening_hook.trim().to_string())
+            } else if !bp.opening_hook.trim().is_empty() {
+                Some(bp.opening_hook.clone())
+            } else {
+                None
+            };
+            let close_hook = if !o.closing_hook.trim().is_empty() {
+                Some(o.closing_hook.trim().to_string())
+            } else if !bp.closing_hook.trim().is_empty() {
+                Some(bp.closing_hook.clone())
+            } else {
+                None
+            };
+
             BranchOption {
-                id: if o.id.is_empty() {
+                id: if o.id.trim().is_empty() {
                     format!("opt_{}", idx + 1)
                 } else {
-                    o.id
+                    o.id.trim().to_string()
                 },
-                title: o.title,
-                summary: o.summary,
-                character_cost: o.character_cost,
-                tension_score: o.tension_score.round() as i32,
-                foreshadow_impact: o.foreshadow_impact,
+                title: o.title.trim().to_string(),
+                summary: o.summary.trim().to_string(),
+                character_cost: o.character_cost.trim().to_string(),
+                tension_score: (o.tension_score.round() as i32).clamp(1, 10),
+                foreshadow_impact: o.foreshadow_impact.trim().to_string(),
+                opening_hook: open_hook,
+                closing_hook: close_hook,
                 blueprint_draft: bp,
             }
         })
@@ -690,6 +751,7 @@ pub async fn run_sepia_critic(
             dynamic_user_prompt: user,
             logical_session_id: chapter_session_id(book_id, chapter_index),
             temperature_override: Some(0.25),
+            reasoning_effort_override: None,
             max_tokens_override: None,
             chapter_tokens_so_far: used_tokens,
             book_max_tokens_per_chapter: book_cfg.max_tokens_per_chapter,
@@ -794,6 +856,7 @@ pub async fn run_adversarial_cut(
             dynamic_user_prompt: user,
             logical_session_id: chapter_session_id(book_id, chapter_index),
             temperature_override: Some(0.35),
+            reasoning_effort_override: None,
             max_tokens_override: None,
             chapter_tokens_so_far: used_tokens,
             book_max_tokens_per_chapter: book_cfg.max_tokens_per_chapter,
@@ -883,6 +946,7 @@ pub async fn run_annotate_revise(
             dynamic_user_prompt: user,
             logical_session_id: chapter_session_id(book_id, chapter_index),
             temperature_override: Some(0.45),
+            reasoning_effort_override: None,
             max_tokens_override: None,
             chapter_tokens_so_far: used_tokens,
             book_max_tokens_per_chapter: book_cfg.max_tokens_per_chapter,
@@ -1001,6 +1065,7 @@ pub async fn run_extract_events(
             dynamic_user_prompt: user,
             logical_session_id: chapter_session_id(book_id, chapter_index),
             temperature_override: Some(0.1),
+            reasoning_effort_override: None,
             max_tokens_override: None,
             chapter_tokens_so_far: used_tokens,
             book_max_tokens_per_chapter: book_cfg.max_tokens_per_chapter,
@@ -1108,6 +1173,7 @@ pub async fn run_world_tick(
             dynamic_user_prompt: user,
             logical_session_id: format!("nf-{book_id}-worldtick"),
             temperature_override: Some(0.45),
+            reasoning_effort_override: None,
             max_tokens_override: None,
             chapter_tokens_so_far: 0,
             book_max_tokens_per_chapter: 500_000,
@@ -1153,20 +1219,22 @@ pub async fn run_branch_forecast(
     let snap_c = snap.clone();
     let hint_owned = prompt_hint.map(|s| s.to_string());
 
-    let (events_len, pack) = tokio::task::spawn_blocking(move || -> AppResult<_> {
-        let events = read_events_sync(&bdir_load.join("events.jsonl"))?;
-        let pack = build_context_pack_sync(
-            &data_dir_c,
-            &bdir_load,
-            &snap_c,
-            chapter_index,
-            &HashSet::new(),
-            &HashSet::new(),
-            hint_owned.as_deref(),
-        )?;
-        Ok((events.len(), pack))
-    })
-    .await??;
+    let (events_len, pack, inferred_world_time) =
+        tokio::task::spawn_blocking(move || -> AppResult<_> {
+            let events = read_events_sync(&bdir_load.join("events.jsonl"))?;
+            let inferred_wt = infer_default_world_time_sync(&bdir_load, chapter_index);
+            let pack = build_context_pack_sync(
+                &data_dir_c,
+                &bdir_load,
+                &snap_c,
+                chapter_index,
+                &HashSet::new(),
+                &HashSet::new(),
+                hint_owned.as_deref(),
+            )?;
+            Ok((events.len(), pack, inferred_wt))
+        })
+        .await??;
 
     let (prefix, suffix) = pack.render_prompts();
 
@@ -1175,26 +1243,33 @@ pub async fn run_branch_forecast(
         .get("branch_forecast")
         .map(|s| strip_dynamic_template_tail(s))
         .unwrap_or_else(|| {
-            "Generate 2-3 contrasting narrative branch options for the upcoming chapter. Return strictly JSON with `options`."
+            "Generate 3 contrasting Chinese narrative branch options for the upcoming chapter. Return strictly JSON with `options`."
                 .to_string()
         });
 
+    // Prefix-Cache alignment: keep immutable book canon `prefix` inside `immutable_system_prefix`!
+    let full_system_prefix = if prefix.trim().is_empty() {
+        sys
+    } else {
+        format!("{sys}\n\n{prefix}")
+    };
+
     let user = format!(
-        "Generate {} contrasting branch options for Chapter {}.\nHint: {}\n\nContext:\n{}\n\n{}",
-        num_options.clamp(2, 3),
+        "请为第 {} 章构思 {} 条截然不同的中文剧情走向。\n作者方向提示：{}\n\n当前章节动态上下文：\n{}",
         chapter_index,
-        prompt_hint.unwrap_or("Maximize dramatic choice and character cost"),
-        prefix,
+        num_options.clamp(2, 3),
+        prompt_hint.unwrap_or("顺着上一章自然推进，突出人物抉择代价与冲突张力"),
         suffix
     );
 
     let resp = llm
         .complete(LlmRequest {
             role: "planner".to_string(),
-            immutable_system_prefix: sys,
+            immutable_system_prefix: full_system_prefix,
             dynamic_user_prompt: user,
             logical_session_id: chapter_session_id(book_id, chapter_index),
             temperature_override: Some(0.75),
+            reasoning_effort_override: None,
             max_tokens_override: None,
             chapter_tokens_so_far: 0,
             book_max_tokens_per_chapter: 500_000,
@@ -1216,17 +1291,17 @@ pub async fn run_branch_forecast(
     })
     .await;
 
-    let mut options = parse_branch_options(&resp.content, chapter_index);
+    if resp.content.trim().is_empty() {
+        return Err(AppError::LlmError(
+            "剧情走向生成结果为空或格式异常，请稍后重试。".to_string(),
+        ));
+    }
+
+    let options = parse_branch_options(&resp.content, chapter_index, inferred_world_time);
     if options.is_empty() {
-        options.push(BranchOption {
-            id: "opt_1".to_string(),
-            title: "Direct Escalation".to_string(),
-            summary: strip_think_and_fences(&resp.content),
-            character_cost: "High personal risk".to_string(),
-            tension_score: 7,
-            foreshadow_impact: "Advances primary arc".to_string(),
-            blueprint_draft: SceneBlueprint::empty(chapter_index),
-        });
+        return Err(AppError::LlmError(
+            "剧情走向生成结果为空或格式异常，请稍后重试。".to_string(),
+        ));
     }
 
     Ok(BranchSet {
@@ -1291,6 +1366,7 @@ pub async fn run_generate_arc(
             dynamic_user_prompt: user,
             logical_session_id: format!("nf-{book_id}-arc"),
             temperature_override: Some(0.6),
+            reasoning_effort_override: None,
             max_tokens_override: None,
             chapter_tokens_so_far: 0,
             book_max_tokens_per_chapter: 500_000,
@@ -1353,6 +1429,7 @@ pub async fn run_short_story_polish(
             dynamic_user_prompt: user,
             logical_session_id: format!("nf-{book_id}-short"),
             temperature_override: Some(0.45),
+            reasoning_effort_override: None,
             max_tokens_override: None,
             chapter_tokens_so_far: 0,
             book_max_tokens_per_chapter: 500_000,

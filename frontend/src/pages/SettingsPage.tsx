@@ -48,42 +48,49 @@ roles:
   planner:
     provider: opencode_go
     model: deepseek-v4.1-flash
+    reasoning_effort: "none"
     temperature: 0.6
     max_tokens: 10240
     max_chapter_tokens_budget: 60000
   writer:
     provider: opencode_go
     model: deepseek-v4.1-flash
+    reasoning_effort: "none"
     temperature: 0.85
     max_tokens: 12000
     max_chapter_tokens_budget: 150000
   critic:
     provider: opencode_go
     model: deepseek-v4.1-flash
+    reasoning_effort: "none"
     temperature: 0.3
     max_tokens: 10240
     max_chapter_tokens_budget: 80000
   de_ai:
     provider: opencode_go
     model: deepseek-v4.1-flash
+    reasoning_effort: "none"
     temperature: 0.4
     max_tokens: 12000
     max_chapter_tokens_budget: 80000
   extractor:
     provider: opencode_go
     model: deepseek-v4.1-flash
+    reasoning_effort: "none"
     temperature: 0.1
     max_tokens: 8192
     max_chapter_tokens_budget: 60000
   deconstructor:
     provider: opencode_go
     model: deepseek-v4.1-flash
+    reasoning_effort: "none"
     temperature: 0.3
     max_tokens: 10240
     max_chapter_tokens_budget: 120000
   world_tick:
     provider: opencode_go
     model: deepseek-v4.1-flash
+    reasoning_effort: "none"
     temperature: 0.5
     max_tokens: 8192
     max_chapter_tokens_budget: 60000

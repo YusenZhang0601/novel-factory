@@ -199,6 +199,8 @@ export interface BranchOption {
   character_cost: string;
   tension_score: number;
   foreshadow_impact: string;
+  opening_hook?: string;
+  closing_hook?: string;
   blueprint_draft?: SceneBlueprint;
 }
 
@@ -375,6 +377,52 @@ export interface QuickFinalizeResponse {
   advisory_issues: DiagnosticIssue[];
   summary: string;
   usage?: UsageMetrics | null;
+}
+
+export type ChapterTaskKind = 'forecast' | 'draft' | 'polish' | 'finalize';
+export type ChapterTaskStatus = 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface ChapterTaskState {
+  task_id: string;
+  book_id: string;
+  chapter_index: number;
+  kind: ChapterTaskKind;
+  status: ChapterTaskStatus;
+  stage: string;
+  started_at: string;
+  updated_at: string;
+  elapsed_ms: number;
+  word_count: number;
+  partial_content?: string | null;
+  error?: string | null;
+  branch_set?: BranchSet | null;
+  diff_title?: string | null;
+  diff_hunks?: DiffHunk[] | null;
+  total_words_cut?: number | null;
+  finalize_result?: QuickFinalizeResponse | null;
+}
+
+export interface ChapterWorkspaceState {
+  book_id: string;
+  chapter_index: number;
+  tasks: ChapterTaskState[];
+  latest_branches?: BranchSet | null;
+}
+
+export interface StartForecastTaskPayload {
+  num_options?: number;
+  prompt_hint?: string;
+}
+
+export interface StartDraftTaskPayload {
+  steering_note?: string;
+  title?: string;
+}
+
+export interface StartPolishTaskPayload {
+  mode: 'cut' | 'annotate';
+  target_cut_words?: number;
+  annotations?: InlineAnnotation[];
 }
 
 export interface ChapterDetail {

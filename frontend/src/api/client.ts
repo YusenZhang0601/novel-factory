@@ -7,6 +7,9 @@ import type {
   CanonBundle,
   ChapterDetail,
   ChapterMeta,
+  ChapterTaskKind,
+  ChapterTaskState,
+  ChapterWorkspaceState,
   CommitChapterResponse,
   ConceptRecord,
   ContextPack,
@@ -34,6 +37,9 @@ import type {
   SecretRecord,
   ShortStoryPlan,
   SkillFile,
+  StartDraftTaskPayload,
+  StartForecastTaskPayload,
+  StartPolishTaskPayload,
   UsageSummary,
   VolumePlan,
   WorldEvent,
@@ -258,6 +264,42 @@ export const api = {
     request<QuickFinalizeResponse>(
       `/api/v1/books/${encodeURIComponent(bookId)}/chapters/${n}/quick-finalize`,
       { method: 'POST', body: JSON.stringify(payload) },
+    ),
+
+  // Server-Side Persistent Chapter Tasks (v0.2.1 Cross-Route Zero-Loss Async)
+  getChapterWorkspaceState: (bookId: string, n: number) =>
+    request<ChapterWorkspaceState>(
+      `/api/v1/books/${encodeURIComponent(bookId)}/chapters/${n}/workspace-state`,
+    ),
+  startForecastTask: (bookId: string, n: number, payload: StartForecastTaskPayload = {}) =>
+    request<ChapterTaskState>(
+      `/api/v1/books/${encodeURIComponent(bookId)}/chapters/${n}/tasks/forecast`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+  startDraftTask: (bookId: string, n: number, payload: StartDraftTaskPayload = {}) =>
+    request<ChapterTaskState>(
+      `/api/v1/books/${encodeURIComponent(bookId)}/chapters/${n}/tasks/draft`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+  startPolishTask: (bookId: string, n: number, payload: StartPolishTaskPayload) =>
+    request<ChapterTaskState>(
+      `/api/v1/books/${encodeURIComponent(bookId)}/chapters/${n}/tasks/polish`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+  startFinalizeTask: (bookId: string, n: number, payload: QuickFinalizePayload = {}) =>
+    request<ChapterTaskState>(
+      `/api/v1/books/${encodeURIComponent(bookId)}/chapters/${n}/tasks/finalize`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+  cancelChapterTask: (bookId: string, n: number, kind: ChapterTaskKind) =>
+    request<ChapterTaskState>(
+      `/api/v1/books/${encodeURIComponent(bookId)}/chapters/${n}/tasks/${encodeURIComponent(kind)}/cancel`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  dismissChapterTask: (bookId: string, n: number, kind: ChapterTaskKind) =>
+    request<{ dismissed: boolean }>(
+      `/api/v1/books/${encodeURIComponent(bookId)}/chapters/${n}/tasks/${encodeURIComponent(kind)}/dismiss`,
+      { method: 'POST', body: JSON.stringify({}) },
     ),
 
   // Auto Cruise

@@ -437,6 +437,35 @@ pub fn load_branches_sync(bdir: &Path) -> AppResult<Vec<BranchSet>> {
     load_json_dir_sync(&bdir.join("plans/branches"))
 }
 
+/// Returns the newest valid persisted `BranchSet` for `chapter_index`, ignoring corrupted
+/// legacy sets whose options all have empty `summary`, and annotating `stale` accurately.
+pub fn load_latest_valid_branches_sync(
+    bdir: &Path,
+    chapter_index: u32,
+) -> AppResult<Option<BranchSet>> {
+    let events_len = read_events_sync(&bdir.join("events.jsonl"))
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let mut valid: Vec<BranchSet> = load_branches_sync(bdir)?
+        .into_iter()
+        .filter(|bs| bs.chapter_index == chapter_index)
+        .filter(|bs| {
+            bs.options
+                .iter()
+                .any(|o| !o.title.trim().is_empty() && !o.summary.trim().is_empty())
+        })
+        .collect();
+    valid.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    let mut latest = match valid.into_iter().next() {
+        Some(b) => b,
+        None => return Ok(None),
+    };
+    if latest.base_event_count < events_len && latest.selected_option_id.is_none() {
+        latest.stale = true;
+    }
+    Ok(Some(latest))
+}
+
 pub fn load_world_ticks_sync(bdir: &Path) -> AppResult<Vec<WorldTickProposal>> {
     load_json_dir_sync(&bdir.join("plans/world_ticks"))
 }

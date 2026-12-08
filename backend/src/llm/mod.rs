@@ -29,6 +29,7 @@ pub struct LlmRequest {
     /// Stable opaque logical session ID (e.g., "nf-{book_id}-ch{n}"), ONLY sent on providers with `session_header`!
     pub logical_session_id: String,
     pub temperature_override: Option<f32>,
+    pub reasoning_effort_override: Option<String>,
     pub max_tokens_override: Option<u32>,
     /// Tokens already spent on this chapter so far (for circuit breaker)
     pub chapter_tokens_so_far: u64,
@@ -269,62 +270,60 @@ impl LlmRouter {
             .map_err(|e| (false, e.to_string()))?;
         let headers = to_reqwest_headers(&hdr_map).map_err(|e| (false, e.to_string()))?;
         let mut temperature = resolve_temperature(provider, route, req.temperature_override);
+        let mut reasoning_effort =
+            resolve_reasoning_effort(route, req.reasoning_effort_override.as_deref());
         let max_tokens = req.max_tokens_override.or(route.max_tokens).unwrap_or(8192);
 
-        let (url, mut body) = build_request_payload(
-            provider,
-            &route.model,
-            &req.immutable_system_prefix,
-            &req.dynamic_user_prompt,
-            temperature,
-            max_tokens,
-            false,
-        );
+        let mut url = String::new();
+        let mut status = reqwest::StatusCode::OK;
+        let mut text = String::new();
 
-        let mut resp = self
-            .client
-            .post(&url)
-            .headers(headers.clone())
-            .timeout(Duration::from_secs(provider.timeout_secs.max(15)))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| (true, format!("HTTP transport error to {provider_id}: {e}")))?;
-
-        let mut status = resp.status();
-        let mut text = resp
-            .text()
-            .await
-            .map_err(|e| (true, format!("Read response body error: {e}")))?;
-
-        // Auto-retry once without `temperature` when newer/reasoning models reject it with HTTP 400
-        if temperature.is_some() && is_temperature_unsupported_400(status.as_u16(), &text) {
-            temperature = None;
-            let (_, retry_body) = build_request_payload(
+        // Allow up to 2 automatic parameter-stripping retries (temperature + reasoning_effort)
+        for _param_attempt in 0..3 {
+            let (req_url, body) = build_request_payload(
                 provider,
                 &route.model,
                 &req.immutable_system_prefix,
                 &req.dynamic_user_prompt,
                 temperature,
+                reasoning_effort.as_deref(),
                 max_tokens,
                 false,
             );
-            body = retry_body;
-            resp = self
+            url = req_url;
+
+            let resp = self
                 .client
                 .post(&url)
-                .headers(headers)
+                .headers(headers.clone())
                 .timeout(Duration::from_secs(provider.timeout_secs.max(15)))
                 .json(&body)
                 .send()
                 .await
                 .map_err(|e| (true, format!("HTTP transport error to {provider_id}: {e}")))?;
+
             status = resp.status();
             text = resp
                 .text()
                 .await
                 .map_err(|e| (true, format!("Read response body error: {e}")))?;
+
+            let mut stripped = false;
+            if temperature.is_some() && is_temperature_unsupported_400(status.as_u16(), &text) {
+                temperature = None;
+                stripped = true;
+            }
+            if reasoning_effort.is_some()
+                && is_reasoning_effort_unsupported_400(status.as_u16(), &text)
+            {
+                reasoning_effort = None;
+                stripped = true;
+            }
+            if !stripped {
+                break;
+            }
         }
+        let _ = url;
 
         if !status.is_success() {
             let retryable = matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504 | 529);
@@ -354,89 +353,68 @@ impl LlmRouter {
 
         let hdr_map = build_provider_headers(&provider, &api_key, &req.logical_session_id)?;
         let headers = to_reqwest_headers(&hdr_map)?;
-        let temperature = resolve_temperature(&provider, &route, req.temperature_override);
+        let mut temperature = resolve_temperature(&provider, &route, req.temperature_override);
+        let mut reasoning_effort =
+            resolve_reasoning_effort(&route, req.reasoning_effort_override.as_deref());
         let max_tokens = req.max_tokens_override.or(route.max_tokens).unwrap_or(8192);
-
-        let (url, body) = build_request_payload(
-            &provider,
-            &route.model,
-            &req.immutable_system_prefix,
-            &req.dynamic_user_prompt,
-            temperature,
-            max_tokens,
-            true,
-        );
 
         let client = self.client.clone();
         let (tx, rx) = mpsc::channel::<StreamDelta>(64);
 
         tokio::spawn(async move {
             let started = Instant::now();
-            let resp_res = client
-                .post(&url)
-                .headers(headers.clone())
-                .timeout(Duration::from_secs(provider.timeout_secs.max(30)))
-                .json(&body)
-                .send()
-                .await;
+            let mut resp_opt = None;
 
-            let mut resp = match resp_res {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = tx
-                        .send(StreamDelta::Error(format!(
-                            "HTTP stream error to {provider_id}: {e}"
-                        )))
-                        .await;
-                    return;
-                }
-            };
+            for _param_attempt in 0..3 {
+                let (url, body) = build_request_payload(
+                    &provider,
+                    &route.model,
+                    &req.immutable_system_prefix,
+                    &req.dynamic_user_prompt,
+                    temperature,
+                    reasoning_effort.as_deref(),
+                    max_tokens,
+                    true,
+                );
+                let resp_res = client
+                    .post(&url)
+                    .headers(headers.clone())
+                    .timeout(Duration::from_secs(provider.timeout_secs.max(30)))
+                    .json(&body)
+                    .send()
+                    .await;
 
-            if !resp.status().is_success() {
-                let code = resp.status().as_u16();
-                let err_txt = resp.text().await.unwrap_or_default();
-                if temperature.is_some() && is_temperature_unsupported_400(code, &err_txt) {
-                    let (_, retry_body) = build_request_payload(
-                        &provider,
-                        &route.model,
-                        &req.immutable_system_prefix,
-                        &req.dynamic_user_prompt,
-                        None,
-                        max_tokens,
-                        true,
-                    );
-                    match client
-                        .post(&url)
-                        .headers(headers)
-                        .timeout(Duration::from_secs(provider.timeout_secs.max(30)))
-                        .json(&retry_body)
-                        .send()
-                        .await
-                    {
-                        Ok(r2) if r2.status().is_success() => {
-                            resp = r2;
-                        }
-                        Ok(r2) => {
-                            let c2 = r2.status().as_u16();
-                            let t2 = r2.text().await.unwrap_or_default();
-                            let _ = tx
-                                .send(StreamDelta::Error(format!(
-                                    "Provider '{provider_id}' HTTP {c2}: {}",
-                                    t2.chars().take(400).collect::<String>()
-                                )))
-                                .await;
-                            return;
-                        }
-                        Err(e) => {
-                            let _ = tx
-                                .send(StreamDelta::Error(format!(
-                                    "HTTP stream retry error to {provider_id}: {e}"
-                                )))
-                                .await;
-                            return;
-                        }
+                let r = match resp_res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = tx
+                            .send(StreamDelta::Error(format!(
+                                "HTTP stream error to {provider_id}: {e}"
+                            )))
+                            .await;
+                        return;
                     }
-                } else {
+                };
+
+                if r.status().is_success() {
+                    resp_opt = Some(r);
+                    break;
+                }
+
+                let code = r.status().as_u16();
+                let err_txt = r.text().await.unwrap_or_default();
+                let mut stripped = false;
+                if temperature.is_some() && is_temperature_unsupported_400(code, &err_txt) {
+                    temperature = None;
+                    stripped = true;
+                }
+                if reasoning_effort.is_some()
+                    && is_reasoning_effort_unsupported_400(code, &err_txt)
+                {
+                    reasoning_effort = None;
+                    stripped = true;
+                }
+                if !stripped {
                     let _ = tx
                         .send(StreamDelta::Error(format!(
                             "Provider '{provider_id}' HTTP {code}: {}",
@@ -446,6 +424,18 @@ impl LlmRouter {
                     return;
                 }
             }
+
+            let resp = match resp_opt {
+                Some(r) => r,
+                None => {
+                    let _ = tx
+                        .send(StreamDelta::Error(format!(
+                            "Provider '{provider_id}' failed after parameter fallback retries"
+                        )))
+                        .await;
+                    return;
+                }
+            };
 
             let mut full_content = String::new();
             let mut full_reasoning = String::new();
@@ -568,12 +558,50 @@ pub fn is_temperature_unsupported_400(status_code: u16, body: &str) -> bool {
             || lower.contains("unknown parameter"))
 }
 
+/// Resolves effective reasoning effort (`override_effort` takes precedence over `route.reasoning_effort`).
+pub fn resolve_reasoning_effort(
+    route: &RoleRoute,
+    override_effort: Option<&str>,
+) -> Option<String> {
+    override_effort
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            route
+                .reasoning_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        })
+}
+
+/// Detects upstream HTTP 400 responses rejecting `reasoning_effort` / `reasoning` parameter.
+pub fn is_reasoning_effort_unsupported_400(status_code: u16, body: &str) -> bool {
+    if status_code != 400 {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    (lower.contains("reasoning_effort")
+        || lower.contains("reasoning.effort")
+        || (lower.contains("reasoning") && lower.contains("effort")))
+        && (lower.contains("unsupported")
+            || lower.contains("deprecated")
+            || lower.contains("not supported")
+            || lower.contains("invalid")
+            || lower.contains("unknown")
+            || lower.contains("unrecognized")
+            || lower.contains("extra_forbidden"))
+}
+
 pub fn build_request_payload(
     provider: &ProviderConfig,
     model: &str,
     immutable_system_prefix: &str,
     dynamic_user_prompt: &str,
     temperature: Option<f32>,
+    reasoning_effort: Option<&str>,
     max_tokens: u32,
     stream: bool,
 ) -> (String, serde_json::Value) {
@@ -593,6 +621,9 @@ pub fn build_request_payload(
             if let Some(t) = temperature {
                 body["temperature"] = serde_json::json!(t);
             }
+            if let Some(eff) = reasoning_effort.map(str::trim).filter(|s| !s.is_empty()) {
+                body["reasoning_effort"] = serde_json::json!(eff);
+            }
             if stream {
                 body["stream_options"] = serde_json::json!({ "include_usage": true });
             }
@@ -609,6 +640,12 @@ pub fn build_request_payload(
             });
             if let Some(t) = temperature {
                 body["temperature"] = serde_json::json!(t);
+            }
+            if let Some(eff) = reasoning_effort
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+            {
+                body["reasoning"] = serde_json::json!({ "effort": eff });
             }
             (url, body)
         }
