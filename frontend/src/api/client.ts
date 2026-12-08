@@ -24,6 +24,8 @@ import type {
   ModelsConfigResponse,
   PlansBundle,
   PromptFile,
+  QuickFinalizePayload,
+  QuickFinalizeResponse,
   RebuildIndexResponse,
   ReferenceDetail,
   ReferenceSummary,
@@ -250,6 +252,11 @@ export const api = {
   ) =>
     request<CommitChapterResponse>(
       `/api/v1/books/${encodeURIComponent(bookId)}/chapters/${n}/commit`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+  quickFinalizeChapter: (bookId: string, n: number, payload: QuickFinalizePayload = {}) =>
+    request<QuickFinalizeResponse>(
+      `/api/v1/books/${encodeURIComponent(bookId)}/chapters/${n}/quick-finalize`,
       { method: 'POST', body: JSON.stringify(payload) },
     ),
 

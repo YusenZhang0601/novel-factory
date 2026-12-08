@@ -1724,3 +1724,222 @@ async fn test_temperature_omission_and_http_400_auto_retry() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_quick_finalize_success_blocking_and_frozen_guard() {
+    let tmp = TempDir::new().unwrap();
+    let state = AppState::init(tmp.path().to_path_buf(), None, None, None).unwrap();
+    let app = build_router(state);
+
+    // 1. Verify health version is 0.2.0 and OpenAPI registers quick-finalize
+    let h_res = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/v1/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(h_res.status(), StatusCode::OK);
+    let h_json: serde_json::Value =
+        serde_json::from_slice(&h_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(h_json["version"], "0.2.0");
+
+    let oa_res = app
+        .clone()
+        .oneshot(Request::builder().uri("/openapi.json").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let oa_json: serde_json::Value =
+        serde_json::from_slice(&oa_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(oa_json["paths"]["/api/v1/books/{id}/chapters/{n}/quick-finalize"].is_object());
+
+    // 2. Import book with ch1 published_frozen and ch2 draft
+    let imp_req = serde_json::json!({
+        "book_id": "qf_book",
+        "title": "Quick Finalize Book",
+        "frozen_upto": 1,
+        "chapters": [
+            { "number": 1, "title": "冻结章", "content": "# 第1章 冻结章\n这是已发布正文。\n" },
+            { "number": 2, "title": "草稿章", "content": "# 第2章 草稿章\n初稿。\n" }
+        ]
+    });
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/books/import")
+                .header("content-type", "application/json")
+                .body(Body::from(imp_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // 3. Frozen chapter ch1 MUST return 409 Conflict
+    let frozen_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/books/qf_book/chapters/1/quick-finalize")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"content":"tamper"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(frozen_res.status(), StatusCode::CONFLICT);
+
+    // 4. Draft with Rule 152 blank-line violation returns 200 with finalized: false + blocking_issues
+    let blocked_body = serde_json::json!({
+        "content": "# 第2章 草稿章\n第一段正文。\n\n第二段之间有违规空行。\n",
+        "ack_advisory": true
+    });
+    let blocked_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/books/qf_book/chapters/2/quick-finalize")
+                .header("content-type", "application/json")
+                .body(Body::from(blocked_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked_res.status(), StatusCode::OK);
+    let blocked_json: serde_json::Value =
+        serde_json::from_slice(&blocked_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(blocked_json["finalized"], false);
+    assert_eq!(blocked_json["status"], "draft");
+    assert!(!blocked_json["blocking_issues"].as_array().unwrap().is_empty());
+
+    // 5. Clean draft passes L1 solvers, gracefully falls back without LLM key, commits CHAPTER_SUMMARY, and marks finalized!
+    let clean_content = "# 第2章 草稿章\n夜色沉沉，灯火在账房窗纸上晃动。\n沈清河推门而入，将油纸包轻轻放在案头。\n";
+    let ok_body = serde_json::json!({
+        "title": "夜访账房",
+        "content": clean_content,
+        "ack_advisory": true
+    });
+    let ok_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/books/qf_book/chapters/2/quick-finalize")
+                .header("content-type", "application/json")
+                .body(Body::from(ok_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status(), StatusCode::OK);
+    let ok_json: serde_json::Value =
+        serde_json::from_slice(&ok_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ok_json["finalized"], true);
+    assert_eq!(ok_json["status"], "finalized");
+    assert_eq!(ok_json["sha256"], sha256_hex(clean_content.as_bytes()));
+    assert!(ok_json["events_committed"].as_u64().unwrap() >= 1);
+    assert!(ok_json["blocking_issues"].as_array().unwrap().is_empty());
+
+    // 6. Verify durability: delete state.db and rebuild-index -> ch2 remains finalized!
+    let bdir = tmp.path().join("books/qf_book");
+    let _ = std::fs::remove_file(db_path_for(&bdir));
+    let _ = std::fs::remove_file(bdir.join(".derived/state.db-wal"));
+    let _ = std::fs::remove_file(bdir.join(".derived/state.db-shm"));
+    rebuild_index_sync("qf_book", &bdir).unwrap();
+    let chs = list_chapters_sync(&open_db_sync(&db_path_for(&bdir)).unwrap()).unwrap();
+    assert_eq!(chs[0].status, ChapterStatus::PublishedFrozen);
+    assert_eq!(chs[1].status, ChapterStatus::Finalized);
+
+    // 7. Counter-proof: repeated quick-finalize ({}) on already-finalized ch2 MUST be idempotent (0 duplicate events!)
+    let events_count_before = read_events_sync(&bdir.join("events.jsonl")).unwrap().len();
+    let dup_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/books/qf_book/chapters/2/quick-finalize")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_res.status(), StatusCode::OK);
+    let dup_json: serde_json::Value =
+        serde_json::from_slice(&dup_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(dup_json["finalized"], true);
+    assert_eq!(dup_json["events_committed"], 0);
+    assert_eq!(
+        read_events_sync(&bdir.join("events.jsonl")).unwrap().len(),
+        events_count_before,
+        "Repeated quick-finalize MUST NOT append duplicate events!"
+    );
+
+    // 8. Counter-proof: empty/whitespace draft MUST be rejected with finalized: false + EMPTY_CHAPTER_DRAFT
+    let empty_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/books/qf_book/chapters/3/quick-finalize")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"content":"   \n  "}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_res.status(), StatusCode::OK);
+    let empty_json: serde_json::Value =
+        serde_json::from_slice(&empty_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(empty_json["finalized"], false);
+    assert!(empty_json["blocking_issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["code"] == "EMPTY_CHAPTER_DRAFT"));
+
+    // 9. Counter-proof: monotonic world_time continuation (ch2 at t=536.65 -> brand-new ch4 defaults to 537.65, NOT 4.0!)
+    append_events_sync(
+        &bdir.join("events.jsonl"),
+        &[WorldEvent::new(
+            EventType::TimelineAnchor,
+            2,
+            536.65,
+            "Ch2 ends at day 536.65",
+            serde_json::json!({ "era_day": 536.65 }),
+        )],
+    )
+    .unwrap();
+    let ch4_body = serde_json::json!({
+        "title": "新章接续",
+        "content": "# 第4章 新章接续\n次日清晨，长街霜白。\n",
+        "ack_advisory": true
+    });
+    let ch4_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/books/qf_book/chapters/4/quick-finalize")
+                .header("content-type", "application/json")
+                .body(Body::from(ch4_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ch4_res.status(), StatusCode::OK);
+    let ch4_json: serde_json::Value =
+        serde_json::from_slice(&ch4_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ch4_json["finalized"], true);
+
+    let chs_after = list_chapters_sync(&open_db_sync(&db_path_for(&bdir)).unwrap()).unwrap();
+    let ch4_meta = chs_after.iter().find(|c| c.chapter_index == 4).unwrap();
+    assert!(
+        (ch4_meta.world_time - 537.65).abs() < 1e-6,
+        "Expected monotonic world_time 537.65 for ch4, got {}",
+        ch4_meta.world_time
+    );
+}

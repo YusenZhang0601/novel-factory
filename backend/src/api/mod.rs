@@ -28,7 +28,7 @@ struct EmbeddedFrontend;
 #[openapi(
     info(
         title = "Novel Factory API",
-        version = "0.1.0",
+        version = "0.2.0",
         description = "Stateless Rust World-Simulation (Fabula) & Narrative Craft (Sjuzhet) API — Dual-Citizen Human/Agent Workbench",
         license(name = "AGPL-3.0-or-later")
     ),
@@ -66,6 +66,7 @@ struct EmbeddedFrontend;
         studio::annotate_revise_chapter,
         studio::extract_events_chapter,
         studio::commit_chapter,
+        studio::quick_finalize_chapter,
         studio::cruise_start,
         studio::cruise_status,
         studio::cruise_pause,
@@ -203,6 +204,8 @@ struct EmbeddedFrontend;
         studio::ExtractEventsResponse,
         studio::CommitChapterRequest,
         studio::CommitChapterResponse,
+        studio::QuickFinalizeRequest,
+        studio::QuickFinalizeResponse,
         studio::CruiseStartRequest,
         studio::CruiseSteerRequest,
         studio::CruiseSteerResponse,
@@ -476,6 +479,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/books/{id}/chapters/{n}/commit",
             post(studio::commit_chapter),
+        )
+        .route(
+            "/books/{id}/chapters/{n}/quick-finalize",
+            post(studio::quick_finalize_chapter),
         )
         .route("/books/{id}/cruise/start", post(studio::cruise_start))
         .route("/books/{id}/cruise/status", get(studio::cruise_status))

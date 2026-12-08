@@ -4,8 +4,8 @@ use crate::models::event::EventType;
 use crate::models::plan::SceneBlueprint;
 use crate::storage::{
     book_fs::{
-        load_arcs_sync, load_blueprint_sync, load_book_config_sync, load_canon_sync,
-        load_volumes_sync, read_chapter_content_sync,
+        infer_default_world_time_sync, load_arcs_sync, load_blueprint_sync, load_book_config_sync,
+        load_canon_sync, load_volumes_sync, read_chapter_content_sync,
     },
     events::read_events_sync,
     is_cjk,
@@ -102,13 +102,21 @@ pub fn build_context_pack_sync(
     let events = read_events_sync(&bdir.join("events.jsonl"))?;
     let volumes = load_volumes_sync(bdir)?;
     let arcs = load_arcs_sync(bdir)?;
-    let bp = load_blueprint_sync(bdir, chapter_index)?
-        .unwrap_or_else(|| SceneBlueprint::empty(chapter_index));
+    let loaded_bp = load_blueprint_sync(bdir, chapter_index)?;
+    let bp = loaded_bp.clone().unwrap_or_else(|| {
+        let mut empty = SceneBlueprint::empty(chapter_index);
+        empty.world_time = infer_default_world_time_sync(bdir, chapter_index);
+        empty
+    });
 
-    let target_world_time = if bp.world_time > 0.0 || bp.narrative_mode == "flashback" {
-        bp.world_time
+    let target_world_time = if loaded_bp.is_some() {
+        if bp.world_time > 0.0 || bp.narrative_mode == "flashback" {
+            bp.world_time
+        } else {
+            infer_default_world_time_sync(bdir, chapter_index)
+        }
     } else {
-        chapter_index as f64
+        bp.world_time
     };
 
     let mut sections: Vec<ContextSection> = Vec::new();

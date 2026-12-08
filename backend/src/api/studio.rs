@@ -4,7 +4,8 @@ use crate::models::book::{ChapterMeta, ChapterStatus};
 use crate::models::event::{EventType, WorldEvent};
 use crate::models::plan::SceneBlueprint;
 use crate::models::review::{
-    DiffHunk, ImpactReport, InlineAnnotation, ReviewReport, RunRecord, UsageMetrics,
+    DiagnosticIssue, DiffHunk, ImpactReport, InlineAnnotation, ReviewReport, RunRecord, Severity,
+    UsageMetrics,
 };
 use crate::pipeline::context_pack::{build_context_pack_sync, ContextPack};
 use crate::pipeline::cruise::CruiseState;
@@ -15,9 +16,9 @@ use crate::pipeline::workflows::{
 use crate::storage::{
     atomic_write_sync,
     book_fs::{
-        book_dir, chapter_meta_path, chapter_tokens_used_sync, list_runs_for_book_sync,
-        load_blueprint_sync, load_book_config_sync, load_canon_sync, log_run_usage_sync,
-        read_chapter_content_sync, save_chapter_draft_sync,
+        book_dir, chapter_meta_path, chapter_tokens_used_sync, infer_default_world_time_sync,
+        list_runs_for_book_sync, load_blueprint_sync, load_book_config_sync, load_canon_sync,
+        log_run_usage_sync, read_chapter_content_sync, save_chapter_draft_sync,
     },
     count_words,
     events::{append_events_sync, read_events_sync},
@@ -180,6 +181,30 @@ pub struct CommitChapterResponse {
     pub sha256: String,
 }
 
+#[derive(Debug, Deserialize, Default, ToSchema)]
+pub struct QuickFinalizeRequest {
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub ack_advisory: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct QuickFinalizeResponse {
+    pub finalized: bool,
+    pub chapter_index: u32,
+    pub status: ChapterStatus,
+    pub sha256: String,
+    pub events_committed: usize,
+    pub blocking_issues: Vec<DiagnosticIssue>,
+    pub advisory_issues: Vec<DiagnosticIssue>,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageMetrics>,
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CruiseStartRequest {
     pub start_chapter: u32,
@@ -249,7 +274,7 @@ pub async fn get_chapter(
             chapter_index: n,
             title: format!("第{}章", n),
             status: ChapterStatus::Draft,
-            world_time: n as f64,
+            world_time: infer_default_world_time_sync(&dir, n),
             pov: String::new(),
             strand: String::new(),
             word_count: count_words(&content),
@@ -602,7 +627,7 @@ pub async fn review_chapter(
                 .as_ref()
                 .map(|b| b.world_time)
                 .or_else(|| chapters.iter().find(|c| c.chapter_index == n).map(|c| c.world_time))
-                .unwrap_or(n as f64);
+                .unwrap_or_else(|| infer_default_world_time_sync(&dir, n));
 
             let rep = run_all_solvers(&SolverInput {
                 book_cfg: &book_cfg,
@@ -764,7 +789,7 @@ pub async fn commit_chapter(
             .as_ref()
             .map(|b| b.world_time)
             .or_else(|| existing_meta.as_ref().map(|m| m.world_time))
-            .unwrap_or(n as f64);
+            .unwrap_or_else(|| infer_default_world_time_sync(&dir, n));
 
         // Enforce ALL 5 Deterministic World-Law Conservation Solvers before atomic commit!
         let report = run_all_solvers(&SolverInput {
@@ -877,6 +902,360 @@ pub async fn commit_chapter(
     .await??;
 
     Ok(Json(out))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/books/{id}/chapters/{n}/quick-finalize",
+    params(("id" = String, Path), ("n" = u32, Path)),
+    request_body = QuickFinalizeRequest,
+    responses((status = 200, body = QuickFinalizeResponse)),
+    tag = "Studio"
+)]
+pub async fn quick_finalize_chapter(
+    State(state): State<AppState>,
+    Path((id, n)): Path<(String, u32)>,
+    Json(req): Json<QuickFinalizeRequest>,
+) -> AppResult<Json<QuickFinalizeResponse>> {
+    enum Phase1Outcome {
+        EarlyReturn(QuickFinalizeResponse),
+        Proceed {
+            report: ReviewReport,
+            draft: String,
+            sha: String,
+            world_time: f64,
+            title: String,
+            pov: String,
+            strand: String,
+        },
+    }
+
+    // Phase 1: Under per-book lock, verify guards, optionally save draft, and run L1 deterministic solvers
+    let phase1 = {
+        let lock = state.locks.lock_for(&id).await;
+        let _guard = lock.lock().await;
+        let data_dir = state.data_dir.clone();
+        let id_c = id.clone();
+        let req_content = req.content.clone();
+        let req_title = req.title.clone();
+        let ack_advisory = req.ack_advisory;
+
+        tokio::task::spawn_blocking(move || -> AppResult<Phase1Outcome> {
+            let dir = book_dir(&data_dir, &id_c)?;
+            let conn = open_db_sync(&db_path_for(&dir))?;
+            let existing_meta = get_chapter_meta_sync(&conn, n)?;
+
+            if let Some(ref em) = existing_meta {
+                if em.status == ChapterStatus::PublishedFrozen {
+                    return Err(AppError::conflict(
+                        "CHAPTER_PUBLISHED_FROZEN",
+                        format!("Chapter {} is published_frozen and physically read-only", n),
+                    ));
+                }
+                if em.status == ChapterStatus::Finalized {
+                    if req_content.is_some() {
+                        return Err(AppError::conflict(
+                            "CHAPTER_FINALIZED_REOPEN_REQUIRED",
+                            format!(
+                                "Chapter {} is already finalized; reopen before editing its content",
+                                n
+                            ),
+                        ));
+                    }
+                    // Idempotent no-op for repeated quick-finalize on an already-finalized chapter (zero duplicate events!)
+                    return Ok(Phase1Outcome::EarlyReturn(QuickFinalizeResponse {
+                        finalized: true,
+                        chapter_index: n,
+                        status: ChapterStatus::Finalized,
+                        sha256: em.sha256.clone(),
+                        events_committed: 0,
+                        blocking_issues: vec![],
+                        advisory_issues: vec![],
+                        summary: format!("Chapter {} is already finalized", n),
+                        usage: None,
+                    }));
+                }
+            }
+
+            if let Some(ref content_text) = req_content {
+                save_chapter_draft_sync(&dir, n, req_title.clone(), content_text, None, None, None)?;
+            }
+
+            let meta_now = get_chapter_meta_sync(&conn, n)?;
+            let draft = read_chapter_content_sync(&dir, n)?;
+            let sha = sha256_hex(draft.as_bytes());
+            let cur_status = meta_now
+                .as_ref()
+                .map(|m| m.status.clone())
+                .unwrap_or(ChapterStatus::Draft);
+
+            // Reject empty / whitespace-only drafts before calling LLM or finalizing
+            if draft.trim().is_empty() {
+                return Ok(Phase1Outcome::EarlyReturn(QuickFinalizeResponse {
+                    finalized: false,
+                    chapter_index: n,
+                    status: cur_status,
+                    sha256: sha,
+                    events_committed: 0,
+                    blocking_issues: vec![DiagnosticIssue {
+                        code: "EMPTY_CHAPTER_DRAFT".to_string(),
+                        solver: "chronology_and_format".to_string(),
+                        severity: Severity::Blocking,
+                        message: format!("Chapter {} draft is empty and cannot be finalized", n),
+                        line: None,
+                        excerpt: None,
+                        suggestion: Some("Write or generate chapter prose before finalizing.".to_string()),
+                        acknowledged: false,
+                    }],
+                    advisory_issues: vec![],
+                    summary: String::new(),
+                    usage: None,
+                }));
+            }
+
+            let book_cfg = load_book_config_sync(&dir)?;
+            let canon = load_canon_sync(&dir)?;
+            let existing_events = read_events_sync(&dir.join("events.jsonl"))?;
+            let existing_chapters = list_chapters_sync(&conn)?;
+            let bp = load_blueprint_sync(&dir, n)?;
+            let world_time = bp
+                .as_ref()
+                .map(|b| b.world_time)
+                .or_else(|| meta_now.as_ref().map(|m| m.world_time))
+                .unwrap_or_else(|| infer_default_world_time_sync(&dir, n));
+
+            let mut report = run_all_solvers(&SolverInput {
+                book_cfg: &book_cfg,
+                canon: &canon,
+                existing_events: &existing_events,
+                existing_chapters: &existing_chapters,
+                chapter_index: n,
+                world_time,
+                blueprint: bp.as_ref(),
+                draft_text: &draft,
+                proposed_events: &[],
+                ack_advisory_codes: &[],
+                enforce_word_count: false,
+            });
+            if ack_advisory {
+                for adv in &mut report.advisory {
+                    adv.acknowledged = true;
+                }
+            }
+
+            if !report.passed_blocking {
+                return Ok(Phase1Outcome::EarlyReturn(QuickFinalizeResponse {
+                    finalized: false,
+                    chapter_index: n,
+                    status: cur_status,
+                    sha256: sha,
+                    events_committed: 0,
+                    blocking_issues: report.blocking,
+                    advisory_issues: report.advisory,
+                    summary: String::new(),
+                    usage: None,
+                }));
+            }
+
+            let title = req_title
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| meta_now.as_ref().map(|m| m.title.clone()))
+                .or_else(|| bp.as_ref().map(|b| b.title.clone()))
+                .unwrap_or_else(|| format!("第{}章", n));
+            let pov = bp
+                .as_ref()
+                .map(|b| b.pov.clone())
+                .or_else(|| meta_now.as_ref().map(|m| m.pov.clone()))
+                .unwrap_or_default();
+            let strand = bp
+                .as_ref()
+                .map(|b| b.strand.clone())
+                .or_else(|| meta_now.as_ref().map(|m| m.strand.clone()))
+                .unwrap_or_default();
+
+            Ok(Phase1Outcome::Proceed {
+                report,
+                draft,
+                sha,
+                world_time,
+                title,
+                pov,
+                strand,
+            })
+        })
+        .await??
+    };
+
+    let (report, draft, sha, world_time, title, pov, strand) = match phase1 {
+        Phase1Outcome::EarlyReturn(early) => return Ok(Json(early)),
+        Phase1Outcome::Proceed {
+            report,
+            draft,
+            sha,
+            world_time,
+            title,
+            pov,
+            strand,
+        } => (report, draft, sha, world_time, title, pov, strand),
+    };
+
+    // Phase 2: Silently extract structured WorldEvents outside lock; gracefully fall back to CHAPTER_SUMMARY on LLM hiccups
+    let mut events_to_commit: Vec<WorldEvent> = Vec::new();
+    let mut llm_usage: Option<UsageMetrics> = None;
+    if !draft.trim().is_empty() {
+        if let Ok((_, proposed, solver_rep, usage)) =
+            run_extract_events(&state.data_dir, &state.config, &state.llm, &id, n).await
+        {
+            llm_usage = Some(usage);
+            if solver_rep.passed_blocking && !proposed.is_empty() {
+                events_to_commit = proposed;
+            }
+        }
+    }
+
+    // Phase 3: Re-acquire per-book lock, re-check frozen/finalized/SHA guards (TOCTOU safe), and atomically commit + fsync
+    let lock = state.locks.lock_for(&id).await;
+    let _guard = lock.lock().await;
+    let data_dir = state.data_dir.clone();
+    let id_c = id.clone();
+    let advisory_issues = report.advisory;
+
+    let resp = tokio::task::spawn_blocking(move || -> AppResult<QuickFinalizeResponse> {
+        let dir = book_dir(&data_dir, &id_c)?;
+        let mut conn = open_db_sync(&db_path_for(&dir))?;
+        if let Some(em) = get_chapter_meta_sync(&conn, n)? {
+            if em.status == ChapterStatus::PublishedFrozen {
+                return Err(AppError::conflict(
+                    "CHAPTER_PUBLISHED_FROZEN",
+                    format!("Chapter {} became published_frozen concurrently", n),
+                ));
+            }
+            if em.status == ChapterStatus::Finalized {
+                // Concurrent double-click already finalized this chapter — return idempotently with 0 duplicate events!
+                return Ok(QuickFinalizeResponse {
+                    finalized: true,
+                    chapter_index: n,
+                    status: ChapterStatus::Finalized,
+                    sha256: em.sha256,
+                    events_committed: 0,
+                    blocking_issues: vec![],
+                    advisory_issues,
+                    summary: format!("Chapter {} was finalized concurrently", n),
+                    usage: llm_usage,
+                });
+            }
+        }
+
+        let current_draft = read_chapter_content_sync(&dir, n)?;
+        let final_sha = sha256_hex(current_draft.as_bytes());
+        if final_sha != sha {
+            return Err(AppError::conflict(
+                "CHAPTER_MODIFIED_CONCURRENTLY",
+                format!(
+                    "Chapter {} changed while finalizing; retry quick-finalize to validate latest text",
+                    n
+                ),
+            ));
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+
+        for ev in &mut events_to_commit {
+            ev.chapter_index = n;
+            if ev.id.is_empty() {
+                ev.id = uuid::Uuid::new_v4().to_string();
+            }
+            if ev.created_at.is_empty() {
+                ev.created_at = now.clone();
+            }
+            if ev.event_type == EventType::ChapterSummary {
+                if !ev.payload.is_object() {
+                    ev.payload = serde_json::json!({});
+                }
+                if let Some(obj) = ev.payload.as_object_mut() {
+                    obj.insert(
+                        "status".to_string(),
+                        serde_json::json!(ChapterStatus::Finalized.as_str()),
+                    );
+                    obj.insert("sha256".to_string(), serde_json::json!(final_sha));
+                    if !title.is_empty() {
+                        obj.insert("title".to_string(), serde_json::json!(title));
+                    }
+                }
+            }
+        }
+
+        let summary_text = if let Some(sum_ev) = events_to_commit
+            .iter()
+            .find(|e| e.event_type == EventType::ChapterSummary)
+        {
+            sum_ev.summary.clone()
+        } else {
+            let excerpt: String = current_draft
+                .lines()
+                .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(180)
+                .collect();
+            let fallback_summary = if excerpt.is_empty() {
+                format!("第{}章 {}", n, title)
+            } else {
+                excerpt
+            };
+            events_to_commit.push(WorldEvent::new(
+                EventType::ChapterSummary,
+                n,
+                world_time,
+                fallback_summary.clone(),
+                serde_json::json!({
+                    "title": title,
+                    "pov": pov,
+                    "strand": strand,
+                    "status": ChapterStatus::Finalized.as_str(),
+                    "sha256": final_sha,
+                }),
+            ));
+            fallback_summary
+        };
+
+        append_events_sync(&dir.join("events.jsonl"), &events_to_commit)?;
+
+        let meta = ChapterMeta {
+            chapter_index: n,
+            title,
+            status: ChapterStatus::Finalized,
+            world_time,
+            pov,
+            strand,
+            word_count: count_words(&current_draft),
+            sha256: final_sha.clone(),
+            updated_at: now,
+            published_platform: None,
+            published_at: None,
+        };
+        atomic_write_sync(
+            &chapter_meta_path(&dir, n),
+            &serde_json::to_vec_pretty(&meta)?,
+        )?;
+        upsert_chapter_sync(&mut conn, &meta, &current_draft)?;
+        project_events_sync(&mut conn, &events_to_commit)?;
+
+        Ok(QuickFinalizeResponse {
+            finalized: true,
+            chapter_index: n,
+            status: ChapterStatus::Finalized,
+            sha256: final_sha,
+            events_committed: events_to_commit.len(),
+            blocking_issues: vec![],
+            advisory_issues,
+            summary: summary_text,
+            usage: llm_usage,
+        })
+    })
+    .await??;
+
+    Ok(Json(resp))
 }
 
 #[utoipa::path(

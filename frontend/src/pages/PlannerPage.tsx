@@ -326,7 +326,7 @@ export const PlannerPage: React.FC = () => {
             />
           </div>
           <Link
-            to={`/books/${encodeURIComponent(bookId)}/chapters/${selectedChapter}`}
+            to={`/console/books/${encodeURIComponent(bookId)}/chapters/${selectedChapter}`}
             data-testid="nf-planner-goto-studio"
             aria-label={`进入第 ${selectedChapter} 章主写作室`}
             className="nf-btn nf-btn-primary text-xs no-underline"

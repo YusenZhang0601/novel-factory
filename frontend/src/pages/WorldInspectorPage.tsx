@@ -400,7 +400,7 @@ export const WorldInspectorPage: React.FC = () => {
                       </div>
                     </div>
                     <Link
-                      to={`/books/${encodeURIComponent(bookId)}/chapters/${ev.chapter_index}`}
+                      to={`/console/books/${encodeURIComponent(bookId)}/chapters/${ev.chapter_index}`}
                       data-testid={`nf-world-event-jump-${ev.id}`}
                       aria-label={`跳转到第 ${ev.chapter_index} 章出处原文`}
                       className="nf-btn text-[11px] py-1 px-2 no-underline shrink-0"
@@ -463,7 +463,7 @@ export const WorldInspectorPage: React.FC = () => {
                     {impact.affected_chapters.map((ac) => (
                       <li key={ac.chapter_index}>
                         <Link
-                          to={`/books/${encodeURIComponent(bookId)}/chapters/${ac.chapter_index}`}
+                          to={`/console/books/${encodeURIComponent(bookId)}/chapters/${ac.chapter_index}`}
                           data-testid={`nf-world-impact-ch-${ac.chapter_index}`}
                           aria-label={`查看受影响的第 ${ac.chapter_index} 章`}
                           className="font-semibold text-[var(--nf-accent)] underline"
@@ -863,7 +863,7 @@ export const WorldInspectorPage: React.FC = () => {
                         <td key={cid} className="py-2 px-2 text-center">
                           {k ? (
                             <Link
-                              to={`/books/${encodeURIComponent(bookId)}/chapters/${k.learned_at_chapter}`}
+                              to={`/console/books/${encodeURIComponent(bookId)}/chapters/${k.learned_at_chapter}`}
                               data-testid={`nf-secret-cell-${sec.id}-${cid}`}
                               aria-label={`${cid} 于第 ${k.learned_at_chapter} 章知晓 ${sec.title}`}
                               className="inline-block rounded bg-[var(--nf-jade-soft)] text-[var(--nf-jade)] px-1.5 py-0.5 text-[10px] nf-mono no-underline"

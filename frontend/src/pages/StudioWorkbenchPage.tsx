@@ -651,7 +651,7 @@ export const StudioWorkbenchPage: React.FC = () => {
             aria-label="切换到上一章"
             disabled={chapterNum <= 1}
             onClick={() =>
-              navigate(`/books/${encodeURIComponent(bookId)}/chapters/${chapterNum - 1}`)
+              navigate(`/console/books/${encodeURIComponent(bookId)}/chapters/${chapterNum - 1}`)
             }
             className="nf-btn p-1.5"
           >
@@ -663,7 +663,9 @@ export const StudioWorkbenchPage: React.FC = () => {
             aria-label="选择当前编辑章节"
             value={chapterNum}
             onChange={(e) =>
-              navigate(`/books/${encodeURIComponent(bookId)}/chapters/${Number(e.target.value)}`)
+              navigate(
+                `/console/books/${encodeURIComponent(bookId)}/chapters/${Number(e.target.value)}`,
+              )
             }
             className="nf-input nf-mono py-1 text-xs"
           >
@@ -682,7 +684,7 @@ export const StudioWorkbenchPage: React.FC = () => {
             data-testid="nf-studio-next-chapter"
             aria-label="切换到下一章"
             onClick={() =>
-              navigate(`/books/${encodeURIComponent(bookId)}/chapters/${chapterNum + 1}`)
+              navigate(`/console/books/${encodeURIComponent(bookId)}/chapters/${chapterNum + 1}`)
             }
             className="nf-btn p-1.5"
           >

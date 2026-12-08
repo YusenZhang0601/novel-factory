@@ -14,8 +14,8 @@ use crate::models::review::{
 use crate::pipeline::context_pack::build_context_pack_sync;
 use crate::pipeline::diff::compute_diff_hunks;
 use crate::storage::book_fs::{
-    book_dir, chapter_tokens_used_sync, load_blueprint_sync, load_book_config_sync,
-    load_canon_sync, log_run_usage_sync, read_chapter_content_sync,
+    book_dir, chapter_tokens_used_sync, infer_default_world_time_sync, load_blueprint_sync,
+    load_book_config_sync, load_canon_sync, log_run_usage_sync, read_chapter_content_sync,
 };
 use crate::storage::count_words;
 use crate::storage::events::read_events_sync;
@@ -930,7 +930,7 @@ pub async fn run_extract_events(
 ) -> AppResult<(String, Vec<WorldEvent>, ReviewReport, UsageMetrics)> {
     let bdir = book_dir(data_dir, book_id)?;
     let bdir_load = bdir.clone();
-    let (draft, book_cfg, canon, existing_events, existing_chapters, bp, used_tokens) =
+    let (draft, book_cfg, canon, existing_events, existing_chapters, bp, used_tokens, world_time) =
         tokio::task::spawn_blocking(move || -> AppResult<_> {
             let draft = read_chapter_content_sync(&bdir_load, chapter_index)?;
             let book_cfg = load_book_config_sync(&bdir_load)?;
@@ -940,6 +940,16 @@ pub async fn run_extract_events(
             let existing_chapters = list_chapters_sync(&conn)?;
             let bp = load_blueprint_sync(&bdir_load, chapter_index)?;
             let used = chapter_tokens_used_sync(&bdir_load, chapter_index);
+            let world_time = bp
+                .as_ref()
+                .map(|b| b.world_time)
+                .or_else(|| {
+                    existing_chapters
+                        .iter()
+                        .find(|c| c.chapter_index == chapter_index)
+                        .map(|c| c.world_time)
+                })
+                .unwrap_or_else(|| infer_default_world_time_sync(&bdir_load, chapter_index));
             Ok((
                 draft,
                 book_cfg,
@@ -948,14 +958,10 @@ pub async fn run_extract_events(
                 existing_chapters,
                 bp,
                 used,
+                world_time,
             ))
         })
         .await??;
-
-    let world_time = bp
-        .as_ref()
-        .map(|b| b.world_time)
-        .unwrap_or(chapter_index as f64);
 
     let snap = config.snapshot();
     let sys = snap

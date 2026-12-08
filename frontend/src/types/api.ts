@@ -359,6 +359,24 @@ export interface CommitChapterResponse {
   sha256: string;
 }
 
+export interface QuickFinalizePayload {
+  content?: string;
+  title?: string;
+  ack_advisory?: boolean;
+}
+
+export interface QuickFinalizeResponse {
+  finalized: boolean;
+  chapter_index: number;
+  status: ChapterStatus;
+  sha256: string;
+  events_committed: number;
+  blocking_issues: DiagnosticIssue[];
+  advisory_issues: DiagnosticIssue[];
+  summary: string;
+  usage?: UsageMetrics | null;
+}
+
 export interface ChapterDetail {
   meta: ChapterMeta;
   content: string;

@@ -202,7 +202,7 @@ export const ShortStoryPage: React.FC = () => {
         title: promoteTitle.trim(),
       });
       setPromoteOpen(false);
-      navigate(`/books/${encodeURIComponent(created.summary.id)}/planner`);
+      navigate(`/console/books/${encodeURIComponent(created.summary.id)}/planner`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {

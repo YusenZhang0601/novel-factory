@@ -97,8 +97,8 @@ export const BookshelfPage: React.FC = () => {
       await loadAll();
       const targetRoute =
         detail.summary.kind === 'short_story'
-          ? `/books/${encodeURIComponent(detail.summary.id)}/short`
-          : `/books/${encodeURIComponent(detail.summary.id)}/planner`;
+          ? `/console/books/${encodeURIComponent(detail.summary.id)}/short`
+          : `/console/books/${encodeURIComponent(detail.summary.id)}/planner`;
       navigate(targetRoute);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -390,7 +390,7 @@ export const BookshelfPage: React.FC = () => {
                   {/* Always-Visible Navigation Actions (Zero Hover-Only!) */}
                   <div className="grid grid-cols-2 gap-1.5 pt-2 border-t border-[var(--nf-border)]">
                     <Link
-                      to={`/books/${encodeURIComponent(book.id)}/chapters/${nextCh}`}
+                      to={`/console/books/${encodeURIComponent(book.id)}/chapters/${nextCh}`}
                       data-testid={`nf-book-open-studio-${book.id}`}
                       aria-label={`进入 ${book.title} 主写作室`}
                       className="nf-btn nf-btn-primary text-xs no-underline"
@@ -399,7 +399,7 @@ export const BookshelfPage: React.FC = () => {
                       写作室 #{nextCh}
                     </Link>
                     <Link
-                      to={`/books/${encodeURIComponent(book.id)}/planner`}
+                      to={`/console/books/${encodeURIComponent(book.id)}/planner`}
                       data-testid={`nf-book-open-planner-${book.id}`}
                       aria-label={`进入 ${book.title} 滚动规划台`}
                       className="nf-btn text-xs no-underline"
@@ -408,7 +408,7 @@ export const BookshelfPage: React.FC = () => {
                       滚动规划
                     </Link>
                     <Link
-                      to={`/books/${encodeURIComponent(book.id)}/world`}
+                      to={`/console/books/${encodeURIComponent(book.id)}/world`}
                       data-testid={`nf-book-open-world-${book.id}`}
                       aria-label={`进入 ${book.title} 世界模拟视图`}
                       className="nf-btn text-xs no-underline"
@@ -417,7 +417,7 @@ export const BookshelfPage: React.FC = () => {
                       世界时间轴
                     </Link>
                     <Link
-                      to={`/books/${encodeURIComponent(book.id)}/short`}
+                      to={`/console/books/${encodeURIComponent(book.id)}/short`}
                       data-testid={`nf-book-open-short-${book.id}`}
                       aria-label={`进入 ${book.title} 短篇工坊`}
                       className="nf-btn text-xs no-underline"

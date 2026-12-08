@@ -4,7 +4,9 @@ use crate::models::canon::{CanonBundle, Character, Faction, LocationGraph, World
 use crate::models::plan::{ArcPlan, BranchSet, SceneBlueprint, ShortStoryPlan, VolumePlan, WorldTickProposal};
 use crate::models::review::{RunRecord, UsageMetrics};
 use crate::storage::{
-    atomic_write_sync, count_words, sha256_hex,
+    atomic_write_sync, count_words,
+    events::read_events_sync,
+    sha256_hex,
     sqlite::{db_path_for, get_chapter_meta_sync, list_chapters_sync, open_db_sync, record_run_usage_sync, upsert_chapter_sync},
     validate_safe_id,
 };
@@ -283,6 +285,38 @@ pub fn load_canon_sync(bdir: &Path) -> AppResult<CanonBundle> {
     })
 }
 
+/// Infers a monotonic default `world_time` for chapter `chapter_index` when no explicit
+/// `world_time`, existing `ChapterMeta`, or `SceneBlueprint` exists:
+/// `max(max_chapter_world_time_before_n, max_event_world_time_before_n) + 1.0`,
+/// falling back to `chapter_index as f64` ONLY if no prior chapters/events exist.
+pub fn infer_default_world_time_sync(bdir: &Path, chapter_index: u32) -> f64 {
+    let mut max_t = f64::NEG_INFINITY;
+
+    if let Ok(conn) = open_db_sync(&db_path_for(bdir)) {
+        if let Ok(chapters) = list_chapters_sync(&conn) {
+            for c in chapters {
+                if c.chapter_index < chapter_index && c.world_time.is_finite() {
+                    max_t = max_t.max(c.world_time);
+                }
+            }
+        }
+    }
+
+    if let Ok(events) = read_events_sync(&bdir.join("events.jsonl")) {
+        for ev in events {
+            if ev.chapter_index < chapter_index && ev.world_time.is_finite() {
+                max_t = max_t.max(ev.world_time);
+            }
+        }
+    }
+
+    if max_t.is_finite() {
+        ((max_t + 1.0) * 100.0).round() / 100.0
+    } else {
+        chapter_index as f64
+    }
+}
+
 pub fn save_chapter_draft_sync(
     bdir: &Path,
     chapter_index: u32,
@@ -338,7 +372,7 @@ pub fn save_chapter_draft_sync(
             .unwrap_or(ChapterStatus::Draft),
         world_time: world_time
             .or_else(|| existing.as_ref().map(|e| e.world_time))
-            .unwrap_or(chapter_index as f64),
+            .unwrap_or_else(|| infer_default_world_time_sync(bdir, chapter_index)),
         pov: pov
             .or_else(|| existing.as_ref().map(|e| e.pov.clone()))
             .unwrap_or_default(),

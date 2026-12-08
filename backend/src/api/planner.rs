@@ -263,7 +263,11 @@ pub async fn get_blueprint(
     let data_dir = state.data_dir.clone();
     let bp = tokio::task::spawn_blocking(move || -> AppResult<SceneBlueprint> {
         let dir = book_dir(&data_dir, &id)?;
-        Ok(load_blueprint_sync(&dir, n)?.unwrap_or_else(|| SceneBlueprint::empty(n)))
+        Ok(load_blueprint_sync(&dir, n)?.unwrap_or_else(|| {
+            let mut empty = SceneBlueprint::empty(n);
+            empty.world_time = crate::storage::book_fs::infer_default_world_time_sync(&dir, n);
+            empty
+        }))
     })
     .await??;
     Ok(Json(bp))
