@@ -60,9 +60,11 @@ novel-factory/
 ├── backend/              # Stateless Rust kernel (Axum, SQLite WAL+FTS5, 5 conservation solvers, LLM router)
 ├── frontend/             # Dual-citizen React 19 + TypeScript + Tailwind workbench
 ├── config-templates/     # Hot-reloaded models.example.yaml, prompts/, skills/, genres/, book & canon examples
-├── deploy/               # Single-container docker-compose.yml, entrypoint.sh, .env.example
+├── deploy/               # Single-container docker-compose.yml, entrypoint.sh, .env.example, and deploy/windows/ native service scripts
 ├── mac-publisher/        # Thin-pointer local publisher CLI (pull, draft-only sync-tomato, lock-published)
 ├── docs/                 # Architecture, OpenCode Go protocol spec, and deployment guides
+├── .github/workflows/    # Linux + Windows CI and tagged release binary pipeline (ci-release.yml)
+├── AGENTS.md             # Agent operating contract, authority map, hard invariants, and verification gates
 ├── Dockerfile            # Multi-stage Node 22 -> Rust (embed-frontend) -> Debian bookworm-slim
 └── LICENSE               # GNU Affero General Public License v3.0 (AGPL-3.0)
 ```
@@ -71,9 +73,11 @@ novel-factory/
 
 ## Documentation
 
+- [Agent Operating Contract & Verification Gates](AGENTS.md)
 - [Architecture & World-Law Conservation Solvers](docs/architecture.md)
 - [OpenCode Go Official Protocol Guide](docs/opencode-go-protocol.md)
 - [Docker Deployment & Disaster Recovery](docs/deployment.md)
+- [Native Windows Deployment (`deploy/windows`)](deploy/windows/README.md)
 - [Local Thin-Pointer Publisher (`mac-publisher`)](mac-publisher/README.md)
 
 ---
