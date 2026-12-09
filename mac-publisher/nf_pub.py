@@ -17,10 +17,13 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import http.client
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import urllib.error
@@ -88,11 +91,124 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _create_ipv4_first_connection(
+    address: tuple[str, int],
+    timeout: float = 30.0,
+    source_address: tuple[str, int] | None = None,
+) -> socket.socket:
+    """Connect preferring IPv4 over IPv6 to avoid macOS mDNS `.local` IPv6 SYN stalls."""
+    host, port = address
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    # Sort IPv4 (AF_INET) entries before IPv6 (AF_INET6) so LAN `.local` hosts connect immediately.
+    infos.sort(key=lambda item: 0 if item[0] == socket.AF_INET else 1)
+    last_err: OSError | None = None
+    per_addr_timeout = min(timeout, 5.0) if len(infos) > 1 else timeout
+    for family, socktype, proto, _, sockaddr in infos:
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(family, socktype, proto)
+            sock.settimeout(per_addr_timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            sock.settimeout(timeout)
+            return sock
+        except OSError as exc:
+            last_err = exc
+            if sock is not None:
+                sock.close()
+    if last_err is not None:
+        raise last_err
+    raise OSError(f"Unable to resolve address {host}:{port}")
+
+
+class _IPv4PreferredHTTPConnection(http.client.HTTPConnection):
+    def connect(self) -> None:
+        self.sock = _create_ipv4_first_connection(
+            (self.host, self.port),
+            self.timeout if self.timeout is not None else 30.0,
+            self.source_address,
+        )
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _IPv4PreferredHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_IPv4PreferredHTTPConnection, req)
+
+
+def _is_lan_or_local_url(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".local"):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+        return addr.is_private or addr.is_loopback or addr.is_link_local
+    except ValueError:
+        return False
+
+
 class NovelFactoryClient:
-    def __init__(self, server_url: str, api_key: str = "", timeout: int = 30) -> None:
+    def __init__(
+        self,
+        server_url: str,
+        api_key: str = "",
+        timeout: int = 30,
+        interface: str = "",
+    ) -> None:
         self.base = server_url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
+        self.interface = interface.strip()
+
+    def _request_via_curl_interface(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        data: bytes | None,
+    ) -> dict[str, Any]:
+        curl_bin = shutil.which("curl")
+        if not curl_bin:
+            raise RuntimeError("`--interface` requires `curl` to be available on PATH.")
+        cmd = [
+            curl_bin,
+            "-sS",
+            "--interface",
+            self.interface,
+            "--max-time",
+            str(self.timeout),
+            "-X",
+            method,
+            "-w",
+            "\n%{http_code}",
+        ]
+        for k, v in headers.items():
+            cmd.extend(["-H", f"{k}: {v}"])
+        if data is not None:
+            cmd.extend(["--data-binary", "@-"])
+        cmd.append(url)
+        proc = subprocess.run(
+            cmd,
+            input=data,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"Connection error for {url} (interface={self.interface}): {err}")
+        out = proc.stdout.decode("utf-8", errors="replace")
+        body, _, status_str = out.rpartition("\n")
+        try:
+            status = int(status_str.strip())
+        except ValueError as exc:
+            raise RuntimeError(f"Unexpected HTTP status from curl for {url}: {out[:200]}") from exc
+        if status >= 400:
+            raise RuntimeError(f"HTTP {status} {method} {url}: {body}")
+        return json.loads(body) if body.strip() else {}
 
     def _request(
         self, method: str, path: str, payload: dict[str, Any] | None = None
@@ -100,7 +216,7 @@ class NovelFactoryClient:
         url = f"{self.base}{path}"
         headers = {
             "Accept": "application/json",
-            "User-Agent": "novel-factory-publisher/0.1",
+            "User-Agent": "novel-factory-publisher/0.2",
         }
         data: bytes | None = None
         if payload is not None:
@@ -109,9 +225,16 @@ class NovelFactoryClient:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
+        if self.interface:
+            return self._request_via_curl_interface(method, url, headers, data)
+
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        handlers: list[Any] = [_IPv4PreferredHTTPHandler()]
+        if _is_lan_or_local_url(url):
+            handlers.append(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with opener.open(req, timeout=self.timeout) as resp:
                 raw = resp.read().decode("utf-8")
                 return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as exc:
@@ -173,8 +296,18 @@ def resolve_runtime(args: argparse.Namespace) -> tuple[NovelFactoryClient, str, 
 
     staging_dir = Path(args.staging_dir or str(cfg.get("staging_dir", "./staging"))).expanduser()
     platform = str(getattr(args, "platform", None) or cfg.get("platform", "tomato")).strip()
+    interface = (
+        getattr(args, "interface", None)
+        or os.environ.get("NOVEL_FACTORY_INTERFACE")
+        or str(cfg.get("network_interface", "")).strip()
+    )
 
-    return NovelFactoryClient(server_url, api_key=api_key), book_id, staging_dir, platform
+    return (
+        NovelFactoryClient(server_url, api_key=api_key, interface=interface),
+        book_id,
+        staging_dir,
+        platform,
+    )
 
 
 def load_manifest(staging_dir: Path) -> dict[str, Any]:
@@ -429,6 +562,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--server", help="Novel Factory server base URL (e.g. http://host:8080)")
     p.add_argument("--book", help="Book ID on the Novel Factory server")
     p.add_argument("--staging-dir", help="Local staging directory for pulled chapters")
+    p.add_argument(
+        "--interface",
+        help="Optional local network interface (e.g. en0) for VPN/TUN LAN bypass via curl",
+    )
 
     sub = p.add_subparsers(dest="command", required=True)
 

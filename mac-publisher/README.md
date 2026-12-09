@@ -33,3 +33,8 @@ python3 nf_pub.py lock-published --chapter 105 --platform tomato
 - It strips Markdown headers, verifies zero stray markup or comment blocks, checks character count, and prepares a clean draft payload + optional clipboard copy.
 - It **NEVER** clicks `Publish`, `Submit`, or `Confirm` on any external publishing platform. Final review and publication remain an explicit human action.
 - `lock-published` enforces byte-level integrity: if the remote chapter text changed after `pull`, the server returns `HTTP 409 Conflict` and refuses to freeze mismatched content.
+
+## LAN & VPN/TUN Reliability
+
+- `nf_pub.py` prefers IPv4 over IPv6 and bypasses HTTP proxies for `.local` / RFC1918 LAN URLs, avoiding macOS mDNS IPv6 SYN stalls.
+- If a system VPN/TUN interface still captures LAN traffic, set `network_interface: "en0"` in `.novel-factory.yaml` (or pass `--interface en0` / `NOVEL_FACTORY_INTERFACE=en0`).

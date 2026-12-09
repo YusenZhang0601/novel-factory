@@ -7,3 +7,5 @@ api_key_env: "NOVEL_FACTORY_API_KEY"
 book_id: "salt_and_tide"
 platform: "tomato"
 staging_dir: "./staging"
+# Optional: bind LAN requests to a specific interface (e.g. "en0") when a VPN/TUN captures local routes
+# network_interface: "en0"
